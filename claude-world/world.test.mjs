@@ -18,3 +18,14 @@ test('editor validates cards, protects concurrent writes and confines state edit
  const v=(await routes['/editor/state']({method:'GET'})).value;payload={expected:v,value:null};assert.equal((await routes['/editor/state']({method:'POST'})).value,null);
  }finally{rmSync(dir,{recursive:true,force:true});}
 });
+test('role-life owns dynamic state while legacy QQ tool delegates and card remains unchanged',async()=>{
+ const dir=mkdtempSync(join(tmpdir(),'world-life-'));try{
+ const legacy=createStateStore(join(dir,'state'));legacy.put('group:12345',{scene:'旧书桌',activity:'修旧书',mood:'平静',updatedAt:'2020-01-01T00:00:00Z',source:'测试旧状态'});
+ const {default:lifeMod}=await import('../role-life/index.mjs');let world,life,tool,context;const cfg={ownerQQ:'99999',allow:{groups:['12345']}};
+ world=mod.setup({dir:fileURLToPath(new URL('.',import.meta.url)),dataDir:()=>join(dir,'state'),config:()=>cfg,use:()=>life,context:f=>context=f,on(){},tool:f=>tool=f,defineTool:v=>v,route(){}});
+ life=lifeMod.setup({dataDir:()=>join(dir,'life'),config:()=>cfg,use:()=>world,context(){},tool(){},defineTool:v=>v,route(){}});
+ const current=life.current('group:12345');assert.equal(current.activity,'修旧书');assert.equal(current.updatedAt,'2020-01-01T00:00:00Z');
+ const result=await tool({chat:{kind:'group',groupId:'12345',chatId:'group:12345'}})[0].execute({activity:'修到第三页'});assert.equal(result.ok,true);assert.equal(life.current('group:12345').activity,'修到第三页');assert.equal(legacy.get('group:12345').activity,'修旧书');
+ assert.ok(render(card,current,'',{stateManaged:true}).text.includes(card.data.name));assert.ok(!render(card,current,'',{stateManaged:true}).text.includes('【当前会话的生活状态】'));
+ }finally{rmSync(dir,{recursive:true,force:true});}
+});

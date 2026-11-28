@@ -7,7 +7,7 @@ export const publicV4=a=>isIP(a)===4&&!denied.check(a,'ipv4');
 export async function download(raw,max=12*1024*1024){
  const u=new URL(raw);if(!['http:','https:'].includes(u.protocol)||u.username||u.password||u.port&&!['80','443'].includes(u.port))throw Error('文件下载地址无效');
  const addresses=await lookup(u.hostname,{all:true,family:4});if(!addresses.length||addresses.some(a=>!publicV4(a.address)))throw Error('不允许访问本机或内网文件地址');
- return new Promise((resolve,reject)=>{const req=(u.protocol==='https:'?https:http).get(u,{lookup:(_h,_o,cb)=>cb(null,addresses[0].address,4)},r=>{
+ return new Promise((resolve,reject)=>{const req=(u.protocol==='https:'?https:http).get(u,{lookup:(_h,options,cb)=>options.all?cb(null,addresses):cb(null,addresses[0].address,4)},r=>{
  if(r.statusCode!==200){r.resume();reject(Error('QQ文件下载失败，请重新上传或检查文件是否过期'));return;}
  let size=0;const chunks=[];r.on('data',b=>{size+=b.length;if(size>max){r.destroy(Error('文件超过12MB限制'));return;}chunks.push(b)});r.on('error',reject);r.on('end',()=>resolve(Buffer.concat(chunks)));
  });const timer=setTimeout(()=>req.destroy(Error('文件下载超时')),20000);req.on('close',()=>clearTimeout(timer));req.on('error',reject);});

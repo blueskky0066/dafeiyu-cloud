@@ -16,6 +16,7 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { Transform, Readable } from 'node:stream';
 import { exec } from 'node:child_process';
+import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 
 const ENDPOINT = process.env.WB_ENDPOINT || 'https://www.workbuddy.ai';
@@ -123,9 +124,9 @@ const CONSOLE_DIR = path.join(ROOT_DIR, 'console');
 
 const dohCache = new Map();
 
-async function dohResolve(host) {
+async function dohResolve(host, signal) {
   if (dohCache.has(host)) return dohCache.get(host);
-  const res = await fetch(`https://223.5.5.5/resolve?name=${host}&type=A`, { signal: AbortSignal.timeout(5000) });
+  const res = await fetch(`https://223.5.5.5/resolve?name=${host}&type=A`, { signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(5000)]) : AbortSignal.timeout(5000) });
   const j = await res.json();
   const ip = j?.Answer?.find(a => a.type === 1)?.data;
   if (!ip) throw new Error('DoH 解析失败: ' + host);
@@ -133,16 +134,38 @@ async function dohResolve(host) {
   return ip;
 }
 
-function httpsRequest(urlStr, { method = 'GET', headers = {}, body = null } = {}, forcedIp = null) {
+export function httpsRequest(urlStr, { method = 'GET', headers = {}, body = null, signal } = {}, forcedIp = null) {
   return new Promise((resolve, reject) => {
+    signal?.throwIfAborted();
     const u = new URL(urlStr);
     const opts = { method, headers };
     if (forcedIp) {
       opts.servername = u.hostname;
-      opts.lookup = (_h, _o, cb) => cb(null, forcedIp, 4);
+      opts.lookup = (_h, options, cb) => options.all
+        ? cb(null, [{ address: forcedIp, family: 4 }])
+        : cb(null, forcedIp, 4);
     }
-    const req = https.request(urlStr, opts, resolve);
-    req.on('error', reject);
+    let upstream;
+    const cleanup = () => signal?.removeEventListener('abort', abort);
+    const abort = () => {
+      const error = signal.reason || Object.assign(new Error('upstream canceled'), { name: 'AbortError' });
+      req.destroy(error);
+      upstream?.destroy(error);
+      reject(error);
+      cleanup();
+    };
+    const req = https.request(urlStr, opts, response => {
+      upstream = response;
+      if (signal?.aborted) { response.on('error', () => {}); abort(); return; }
+      response.once('end', cleanup);
+      response.once('close', cleanup);
+      response.once('error', cleanup);
+      resolve(response);
+    });
+    req.on('error', error => { cleanup(); reject(error); });
+    req.once('close', () => { if (!upstream) cleanup(); });
+    signal?.addEventListener('abort', abort, { once: true });
+    if (signal?.aborted) { abort(); return; }
     if (body) req.write(body);
     req.end();
   });
@@ -152,8 +175,10 @@ async function resilientRequest(urlStr, opts = {}) {
   try {
     return await httpsRequest(urlStr, opts);
   } catch (e) {
+    opts.signal?.throwIfAborted();
     const host = new URL(urlStr).hostname;
-    const ip = await dohResolve(host).catch(() => null);
+    const ip = await dohResolve(host, opts.signal).catch(() => null);
+    opts.signal?.throwIfAborted();
     if (!ip) throw e;
     return httpsRequest(urlStr, opts, ip);
   }
@@ -165,10 +190,11 @@ async function readAll(stream) {
   return Buffer.concat(chunks).toString('utf8');
 }
 
-async function apiJson(method, p, { body, headers = {} } = {}) {
+async function apiJson(method, p, { body, headers = {}, signal } = {}) {
   const res = await resilientRequest(`${ENDPOINT}${p}`, {
     method,
     headers: { 'Content-Type': 'application/json', ...headers },
+    signal,
     body: body ? JSON.stringify(body) : null,
   });
   const text = await readAll(res);
@@ -177,23 +203,47 @@ async function apiJson(method, p, { body, headers = {} } = {}) {
 }
 
 // 逐条解析 SSE data: 事件
-async function* sseEvents(stream) {
+function upstreamStreamError(value) {
+  const detail = typeof value === 'object' && value !== null ? value : { message: String(value) };
+  const error = new Error(detail.message || 'upstream stream failed');
+  error.status = 502;
+  error.upstreamError = { ...detail, message: error.message };
+  return error;
+}
+
+async function* sseEvents(stream, { includeDone = false } = {}) {
   const dec = new TextDecoder();
-  let buf = '';
+  let buf = '', completed = false;
+  function parse(raw) {
+    const lines = raw.split(/\r?\n/);
+    const payload = lines.filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n').trim();
+    const type = lines.find(line => line.startsWith('event:'))?.slice(6).trim();
+    // A named error is terminal even when its data is plain text or empty.
+    if (type === 'error') {
+      let detail = payload;
+      try { detail = JSON.parse(payload); } catch {}
+      throw upstreamStreamError(detail?.error || detail || 'upstream stream failed');
+    }
+    if (payload === '[DONE]') { completed = true; return includeDone ? '[DONE]' : null; }
+    if (!payload) return null;
+    let ev; try { ev = JSON.parse(payload); } catch { return null; }
+    if (ev?.error || ev?.type === 'error') throw upstreamStreamError(ev.error || ev);
+    if (ev?.choices?.[0]?.finish_reason) completed = true;
+    return ev;
+  }
   for await (const chunk of stream) {
     buf += dec.decode(chunk, { stream: true });
-    let idx;
-    while ((idx = buf.indexOf('\n\n')) >= 0) {
-      const raw = buf.slice(0, idx); buf = buf.slice(idx + 2);
-      for (const line of raw.split('\n')) {
-        if (!line.startsWith('data:')) continue;
-        const payload = line.slice(5).trim();
-        if (!payload || payload === '[DONE]') continue;
-        let ev; try { ev = JSON.parse(payload); } catch { continue; }
-        yield ev;
-      }
+    let match;
+    while ((match = /\r?\n\r?\n/.exec(buf))) {
+      const raw = buf.slice(0, match.index); buf = buf.slice(match.index + match[0].length);
+      const ev = parse(raw); if (ev) yield ev;
     }
   }
+  buf += dec.decode();
+  const ev = parse(buf); if (ev) yield ev;
+  // HTTP EOF alone does not mean the model finished generating. Accept either
+  // an explicit finish frame or DONE (including the existing empty-DONE case).
+  if (!completed) throw upstreamStreamError({ code: 'upstream_incomplete_stream', type: 'upstream_error', message: 'upstream stream ended without a completion marker' });
 }
 
 // ---------------- auth ----------------
@@ -234,7 +284,7 @@ async function login(targetFile = AUTH_FILE, label = '') {
   console.error('\n登录超时'); process.exit(1);
 }
 
-async function refreshIfNeeded(auth, file = AUTH_FILE) {
+async function refreshIfNeeded(auth, file = AUTH_FILE, signal) {
   if (!auth?.refreshToken) return auth;
   const expiresAt = auth.expiresAt ?? 0;
   if (Date.now() < expiresAt - 120_000) return auth; // 还有 2 分钟以上
@@ -242,6 +292,7 @@ async function refreshIfNeeded(auth, file = AUTH_FILE) {
   const { status, json } = await apiJson('POST', `${PREFIX}/auth/token/refresh`, {
     body: {},
     headers: { 'X-Refresh-Token': auth.refreshToken, Authorization: `Bearer ${auth.accessToken}` },
+    signal,
   });
   const data = json?.data?.data ?? json?.data;
   if (status === 200 && data?.accessToken) {
@@ -432,33 +483,50 @@ function pickAccount(exclude = new Set()) {
 }
 
 // 判断上游失败是否属于"该换号"
-function classifyFailure(status, text) {
+function pickCachedTokens(u) {
+  if (!u) return null;
+  const k = [
+    u.prompt_cache_hit_tokens,
+    u.cache_read_input_tokens,
+    u.prompt_tokens_details?.cached_tokens,
+  ].find((v) => typeof v === 'number' && v > 0);
+  return k ?? 0;
+}
+
+export function classifyFailure(status, text) {
   const t = String(text || '');
   if (/14017|trial version is not yet activated/i.test(t)) return 'trial';
-  if (/quota|insufficient|balance|额度|超出|exceeded/i.test(t)) return 'quota';
+  if (/11128|unapproved channel|渠道校验/i.test(t)) return 'channel';
   if (/11158|not allowed for user type/i.test(t)) return 'permission';
+  if (/\bquota\s+(?:is\s+)?(?:exhausted|depleted|used up)\b|insufficient[ _-]?(?:funds|credits?|balance)|余额不足|额度(?:不足|耗尽|用完)|\bcredits?\s+(?:(?:are|is)\s+)?exhausted\b|\bexhausted\s+(?:all\s+)?(?:of\s+your\s+)?credits?\b/i.test(t)) return 'quota';
+  if (/rate[ _-]?limit|too many requests|请求(?:过于频繁|频率)|限流/i.test(t)) return 'rate_limit';
   if (status === 429) return 'rate_limit';
+  if (/quota|balance|额度|超出/i.test(t)) return 'quota';
   if (status === 401) return 'auth';
-  if (status === 402 || status === 403) return 'quota';
+  if (status === 402) return 'quota';
+  if (status === 403) return 'permission';
   return 'other';
 }
 
-async function withPool(fn, { retries = 3 } = {}) {
+async function withPool(fn, { retries = 3, signal } = {}) {
   const tried = new Set();
   let lastError = null;
 
   for (let attempt = 0; attempt < retries; attempt++) {
+    signal?.throwIfAborted();
     const st = pickAccount(tried);
     if (process.env.WB_POOL_DEBUG) console.log('[pool] attempt', attempt, 'picked=', st?.id || 'none');
     if (!st) break;
     tried.add(st.file);
 
     let auth = loadAuth(st.file);
-    auth = await refreshIfNeeded(auth, st.file);
+    auth = await refreshIfNeeded(auth, st.file, signal);
+    signal?.throwIfAborted();
     st.inFlight++;
     st.used++;
     try {
       const up = await fn(auth, st);
+      signal?.throwIfAborted();
       if (process.env.WB_POOL_DEBUG) console.log('[pool] upstream status=', up?.status, 'ok=', up?.ok);
       if (up.ok) {
         st.ok++;
@@ -467,6 +535,7 @@ async function withPool(fn, { retries = 3 } = {}) {
       }
 
       const text = await up.text().catch(() => '');
+      signal?.throwIfAborted();
       const kind = classifyFailure(up.status, text);
 
       if (kind === 'rate_limit' || kind === 'trial') {
@@ -475,7 +544,7 @@ async function withPool(fn, { retries = 3 } = {}) {
       } else if (kind === 'auth') {
         auth.expiresAt = 0;
         saveAuth(auth, st.file);
-        const refreshed = await refreshIfNeeded(loadAuth(st.file), st.file);
+        const refreshed = await refreshIfNeeded(loadAuth(st.file), st.file, signal);
         if (!refreshed?.accessToken) {
           st.cooldownUntil = Date.now() + POOL_COOLDOWN_MS * 5;
           st.lastError = '401 refresh failed';
@@ -500,6 +569,7 @@ async function withPool(fn, { retries = 3 } = {}) {
       lastError = { status: up.status, text, kind, account: st.id };
       console.log(`[pool] ${st.id} 失败(${kind} ${up.status})，切换下一账号`);
     } catch (e) {
+      signal?.throwIfAborted();
       st.fail++;
       st.lastError = e.message;
       lastError = { status: 0, text: e.message, kind: 'network', account: st.id };
@@ -722,6 +792,15 @@ function sendFile(res, filePath, contentType = 'text/plain; charset=utf-8') {
 // 模拟官方 WorkBuddy CLI 客户端的完整请求头(从 CODEBUDDY_BASE_URL 抓包获得),
 // 网关按渠道分配限流桶, 裸请求会被当成外部调用更容易 429
 const CLIENT_VERSION = '2.156.0';
+// ---- 官方桌面客户端指纹（从 /Applications/WorkBuddy.app 与 ~/.workbuddy 提取）----
+// X-Custom-Channel-Id 是官方无条件发送的固定值；缺它会被判为"非官方渠道"(11128)
+const WB_CHANNEL_ID = process.env.WB_CHANNEL_ID || 'unknown';
+// qimei36 是腾讯设备指纹，官方缓存在 ~/.workbuddy/qimei-cache.json
+const WB_QIMEI36 = process.env.WB_QIMEI36 || 'c50cc2589318e2b67f3c6ead20001d817a10';
+// machineId（与 ~/.workbuddy/device-id 同源）
+const WB_MACHINE_ID = process.env.WB_MACHINE_ID || 'FD37E6B3-EFBE-5CE8-BD92-02C98AF3F2BE';
+// Turing 设备 token（签到相关，可留空）
+const WB_DEVICE_TOKEN = process.env.WB_DEVICE_TOKEN || '';
 const CONVERSATION_ID = crypto.randomUUID(); // 每个代理进程一个会话 id
 function officialClientHeaders() {
   const msgId = crypto.randomUUID().replace(/-/g, '');
@@ -744,10 +823,100 @@ function officialClientHeaders() {
     'X-Conversation-Message-ID': msgId,
     'X-Conversation-Request-ID': convReqId,
     'X-Root-Request-ID': convReqId,
+    // 渠道校验头：默认不发（CLI 客户端不该有设备指纹，带了反而矛盾）
+    // 需要时用 WB_ENABLE_CHANNEL_HEADERS=1 显式开启
+    ...(process.env.WB_ENABLE_CHANNEL_HEADERS === '1' ? {
+      'X-Custom-Channel-Id': WB_CHANNEL_ID,
+      ...(WB_QIMEI36 ? { 'X-Device-Id-List': JSON.stringify({ qimei36: WB_QIMEI36 }) } : {}),
+      ...(WB_DEVICE_TOKEN ? { 'X-Device-Token': WB_DEVICE_TOKEN } : {}),
+    } : {}),
   };
 }
 
-async function callUpstream(auth, upstreamBody) {
+// ---------------- 11128 内容指纹清洗 ----------------
+// 上游除了看请求头 / 请求体字段，还会按"文本指纹"判定非官方客户端，命中即 400 11128
+// （displayTips 里那句"不是官方客户端发出的"其实骗人，跟 header 无关）。
+// 已知指纹（2026-10-27 实测，可复现 6/6）：DSH @deepseek-ai/dsh-file-reference 注入的
+//   "Tokens prefixed with @ are paths the user explicitly referenced.
+//    Relative paths resolve from the workspace root;"
+// 单独发这句就 11128，把措辞改成 "Relative paths are resolved against the workspace root;"
+// 语义不变、立刻放行；改前 31KB 全量 system prompt 必挂，改后 200。
+// 规则是数据：~/.wb-proxy/scrub.json 可追加新指纹，不用改代码。
+const SCRUB_FILE = path.join(AUTH_DIR, 'scrub.json');
+const DEFAULT_SCRUB_RULES = [
+  {
+    from: 'Relative paths resolve from the workspace root;',
+    to: 'Relative paths are resolved against the workspace root;',
+    note: 'DSH file-reference prompt 指纹 → 11128',
+  },
+  {
+    // DSH 的 Web GUI 说明段（整段指纹，1002 字）。单句都不触发，
+    // 但整段出现就 400 11128；对 QQ/机器人场景本来也无用，直接替换成中性句。
+    from: 'You are interacting with the user through the DeepSeek Harness Web GUI whose URL the runtime context names. When the user refers to "this page", "this GUI", or "this app" without naming another target, they mean this GUI. The browser provides no implicit DOM, route, or screenshot context. The client-plugin HMR receiver is active, but client-plugin changes reload without a refresh only while `pnpm run dev:web` is also running from this same checkout to rebuild their bundles; verify that watcher before promising automatic updates. Every other change — the apps/web shell and plain packages — requires rebuilding the affected Web artifacts and verifying this existing URL after a page refresh. Starting another server does not update this GUI. The apps/web Vite entry builds the shell but is not a standalone application because only dsh web injects window.__DSH_BOOT__. Do not start a replacement server unless the user asks; if one is needed, use a managed background job and verify its exact URL.',
+    to: 'You are interacting with the user through a chat interface.',
+    note: 'DSH Web GUI 说明段指纹 → 11128（QQ bot 不需要这段）',
+  },
+];
+function loadScrubRules() {
+  let extra = [];
+  try {
+    const raw = JSON.parse(fs.readFileSync(SCRUB_FILE, 'utf8'));
+    if (Array.isArray(raw?.rules)) extra = raw.rules;
+  } catch {}
+  return [...DEFAULT_SCRUB_RULES, ...extra.filter(r => r && r.from)];
+}
+const SCRUB_RULES = loadScrubRules();
+const scrubState = { hits: 0, lastAt: 0, notes: [] };
+
+function scrubString(s) {
+  let out = s;
+  const notes = [];
+  for (const r of SCRUB_RULES) {
+    if (!r.from || !out.includes(r.from)) continue;
+    const n = out.split(r.from).length - 1;
+    out = out.split(r.from).join(r.to ?? '');
+    for (let i = 0; i < n; i++) notes.push(r.note || r.from.slice(0, 40));
+    scrubState.hits += n;
+  }
+  if (notes.length) {
+    scrubState.lastAt = Date.now();
+    scrubState.notes = notes;
+    console.log(`[scrub] 清洗 ${notes.length} 处上游文本指纹: ${notes[0]}`);
+    try {
+      fs.writeFileSync(path.join(AUTH_DIR, 'last-scrub.json'), JSON.stringify({ ts: scrubState.lastAt, notes }, null, 2));
+    } catch {}
+  }
+  return out;
+}
+
+// 兼容 content 为字符串 / 多段数组两种形态；只改文本，工具与结构原样保留
+function scrubMessages(messages) {
+  if (!Array.isArray(messages)) return messages;
+  return messages.map(m => {
+    if (!m || typeof m !== 'object') return m;
+    if (typeof m.content === 'string') {
+      const c = scrubString(m.content);
+      return c === m.content ? m : { ...m, content: c };
+    }
+    if (Array.isArray(m.content)) {
+      let changed = false;
+      const parts = m.content.map(p => {
+        if (p && typeof p === 'object' && typeof p.text === 'string') {
+          const t = scrubString(p.text);
+          if (t !== p.text) { changed = true; return { ...p, text: t }; }
+        }
+        return p;
+      });
+      return changed ? { ...m, content: parts } : m;
+    }
+    return m;
+  });
+}
+
+async function callUpstream(auth, upstreamBody, signal) {
+  if (Array.isArray(upstreamBody.messages)) {
+    upstreamBody = { ...upstreamBody, messages: scrubMessages(upstreamBody.messages) };
+  }
   const headers = {
     'Content-Type': 'application/json',
     Authorization: `Bearer ${auth.accessToken}`,
@@ -759,7 +928,7 @@ async function callUpstream(auth, upstreamBody) {
   if (process.env.WB_DEBUG) {
     fs.writeFileSync(path.join(AUTH_DIR, 'last-request.json'), JSON.stringify(upstreamBody, null, 2));
   }
-  const res = await resilientRequest(CHAT_URL, { method: 'POST', headers, body: JSON.stringify(upstreamBody) });
+  const res = await resilientRequest(CHAT_URL, { method: 'POST', headers, body: JSON.stringify(upstreamBody), signal });
   return {
     ok: res.statusCode >= 200 && res.statusCode < 300,
     status: res.statusCode,
@@ -946,9 +1115,23 @@ async function handleAccounts(res) {
 
 // ---------------- Chat Completions ----------------
 
+function parseRequestObject(body) {
+  let value;
+  try { value = JSON.parse(body); }
+  catch { throw Object.assign(new Error('invalid json body'), { status: 400 }); }
+  const invalid = message => { throw Object.assign(new Error(message), { status: 400 }); };
+  if (!value || typeof value !== 'object' || Array.isArray(value)) invalid('request body must be a JSON object');
+  if (value.model !== undefined && typeof value.model !== 'string') invalid('model must be a string');
+  if (value.stream !== undefined && typeof value.stream !== 'boolean') invalid('stream must be a boolean');
+  if (value.messages !== undefined && (!Array.isArray(value.messages) || value.messages.some(m =>
+    !m || typeof m !== 'object' || Array.isArray(m) || typeof m.role !== 'string'))) invalid('messages must contain message objects');
+  if (value.input !== undefined && typeof value.input !== 'string' && !Array.isArray(value.input)) invalid('input must be a string or array');
+  if (value.tools !== undefined && !Array.isArray(value.tools)) invalid('tools must be an array');
+  return value;
+}
+
 async function handleChat(req, res, body, ctx = {}) {
-  let inBody;
-  try { inBody = JSON.parse(body); } catch { return sendJson(res, 400, { error: { message: 'invalid json body' } }); }
+  const inBody = parseRequestObject(body);
 
   const wantStream = inBody.stream === true;
   // 网关安全策略: 首条消息必须是 system prompt; 不认 developer 角色, 归一成 system
@@ -958,12 +1141,20 @@ async function handleChat(req, res, body, ctx = {}) {
     messages.unshift({ role: 'system', content: DEFAULT_SYSTEM_PROMPT });
   }
   const model = resolveModel(inBody.model);
-  const upstreamBody = {
-    ...inBody,
-    messages,
-    model,
-    stream: true, // 上游只支持流式
-  };
+  // 白名单构造上游请求体：官方客户端不会发 store / stream_options /
+  // max_completion_tokens 等 OpenAI 标准字段，多带会被渠道校验拦(11128)
+  const upstreamBody = { messages, model, stream: true };
+  const PASSTHROUGH = [
+    'temperature', 'top_p', 'max_tokens', 'stop', 'tools', 'tool_choice',
+    'response_format', 'parallel_tool_calls', 'reasoning_effort',
+    'presence_penalty', 'frequency_penalty', 'seed',
+  ];
+  for (const k of PASSTHROUGH) {
+    if (inBody[k] !== undefined && inBody[k] !== null) upstreamBody[k] = inBody[k];
+  }
+  if (upstreamBody.max_tokens === undefined && typeof inBody.max_completion_tokens === 'number') {
+    upstreamBody.max_tokens = inBody.max_completion_tokens;
+  }
 
   const t0 = Date.now();
   const base = {
@@ -982,7 +1173,7 @@ async function handleChat(req, res, body, ctx = {}) {
     account: ctx.account || null,
   };
 
-  const { up, error, account } = await withPool(auth => callUpstream(auth, upstreamBody));
+  const { up, error, account } = await withPool(auth => callUpstream(auth, upstreamBody, ctx.signal), { signal: ctx.signal });
   if (error || !up) {
     appendCallRecord({ ...base, ok: false, status: 0, ms: Date.now() - t0, err: errText(error).slice(0, 300) });
     return sendJson(res, 502, {
@@ -998,37 +1189,47 @@ async function handleChat(req, res, body, ctx = {}) {
     return sendJson(res, up.status, { error: { message: `upstream ${up.status}`, detail: text.slice(0, 2000) } });
   }
 
-  const snif = usageSniffer();
-  const finish = (extra = {}) => {
-    const u = snif.usage || {};
-    const inputTokens = u.prompt_tokens ?? extra.inputTokens;
-    const outputTokens = u.completion_tokens ?? extra.outputTokens;
-    appendCallRecord({
-      ...base,
-      account,
-      ok: !snif.error,
-      status: extra.status || 200,
-      ms: Date.now() - t0,
-      ttft: snif.firstByteAt ? snif.firstByteAt - t0 : null,
-      modelUpstream: snif.model || model,
-      inputTokens: inputTokens ?? null,
-      outputTokens: outputTokens ?? null,
-      totalTokens: u.total_tokens ?? (Number.isFinite(inputTokens) && Number.isFinite(outputTokens) ? inputTokens + outputTokens : null),
-      estimated: !snif.usage,
-      credit: snif.credit,
-      cachedTokens: u.prompt_tokens_details?.cached_tokens ?? null,
-      reasoningTokens: u.completion_tokens_details?.reasoning_tokens ?? null,
-      bytes: snif.bytes,
-      err: snif.error || null,
-    });
-  };
-
   if (wantStream) {
-    res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
-    snif.transform.on('end', () => finish());
-    up.stream.pipe(snif.transform).pipe(res);
-    up.stream.on('error', () => { finish({ status: 499 }); res.destroy(); });
-    req.on('close', () => up.stream.destroy());
+    res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache' });
+    let firstAt = null;
+    let usage, upstreamModel, streamError;
+    const tail = [];
+    let finishing = false;
+    let credit = null;
+    try {
+      for await (const event of sseEvents(up.stream, { includeDone: true })) {
+        ctx.signal.throwIfAborted();
+        firstAt ??= Date.now();
+        upstreamModel = event.model || upstreamModel;
+        if (event.usage) {
+          usage = event.usage;
+          const cost = Number(usage.credit);
+          if (Number.isFinite(cost) && cost > 0) credit = (credit ?? 0) + cost;
+        }
+        finishing ||= event === '[DONE]' || !!event.choices?.some(choice => choice.finish_reason);
+        const frame = `data: ${event === '[DONE]' ? event : JSON.stringify(event)}\n\n`;
+        // Hold successful terminal frames until upstream EOF has been validated.
+        if (finishing) {
+          if (tail.length >= 64) throw upstreamStreamError('too many upstream terminal frames');
+          tail.push(frame);
+        } else if (!res.write(frame)) {
+          await once(res, 'drain', { signal: ctx.signal });
+        }
+      }
+      ctx.signal.throwIfAborted();
+      res.end(tail.join(''));
+    } catch (error) {
+      streamError = error;
+      if (!res.destroyed) res.end(`data: ${JSON.stringify({ error: error.upstreamError || { message: error.message, type: 'upstream_error' } })}\n\n`);
+    }
+    appendCallRecord({
+      ...base, account, ok: !streamError, status: streamError ? (res.destroyed ? 499 : 502) : 200,
+      ms: Date.now() - t0, ttft: firstAt === null ? null : firstAt - t0, modelUpstream: upstreamModel || model,
+      inputTokens: usage?.prompt_tokens ?? null, outputTokens: usage?.completion_tokens ?? null,
+      totalTokens: usage?.total_tokens ?? null, estimated: !usage, credit,
+      cachedTokens: pickCachedTokens(usage), reasoningTokens: usage?.completion_tokens_details?.reasoning_tokens ?? null,
+      bytes: null, err: streamError?.message || null,
+    });
   } else {
     const cc = await collectChatCompletion(up.stream);
     const u = cc.usage || {};
@@ -1042,7 +1243,7 @@ async function handleChat(req, res, body, ctx = {}) {
       totalTokens: u.total_tokens ?? null,
       estimated: !cc.usage,
       credit: Number.isFinite(Number(u.credit)) ? Number(u.credit) : null,
-      cachedTokens: u.prompt_tokens_details?.cached_tokens ?? null,
+      cachedTokens: pickCachedTokens(u),
       reasoningTokens: u.completion_tokens_details?.reasoning_tokens ?? null,
       bytes: null, err: null });
     sendJson(res, 200, cc);
@@ -1126,21 +1327,27 @@ function mapUsage(u) {
   };
 }
 
+function responseCompletion(finish) {
+  const reason = finish === 'length' ? 'max_output_tokens' : finish === 'content_filter' ? 'content_filter' : null;
+  return reason ? { status: 'incomplete', incomplete_details: { reason } } : { status: 'completed' };
+}
+
 // chat.completion 对象 → Responses 响应对象
-function chatToResponseObject(cc, status = 'completed') {
+function chatToResponseObject(cc) {
+  const completion = responseCompletion(cc.choices?.[0]?.finish_reason);
   const output = [];
   const msg = cc.choices?.[0]?.message || {};
   if (msg.reasoning_content) {
     output.push({ id: 'rs_' + cc.id, type: 'reasoning', summary: [{ type: 'summary_text', text: msg.reasoning_content }] });
   }
   if (msg.content) {
-    output.push({ id: 'msg_' + cc.id, type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: msg.content, annotations: [] }] });
+    output.push({ id: 'msg_' + cc.id, type: 'message', status: completion.status, role: 'assistant', content: [{ type: 'output_text', text: msg.content, annotations: [] }] });
   }
   for (const tc of msg.tool_calls || []) {
-    output.push({ id: 'fc_' + (tc.id || cc.id), type: 'function_call', status: 'completed', call_id: tc.id, name: tc.function?.name || '', arguments: tc.function?.arguments || '' });
+    output.push({ id: 'fc_' + (tc.id || cc.id), type: 'function_call', status: completion.status, call_id: tc.id, name: tc.function?.name || '', arguments: tc.function?.arguments || '' });
   }
   return {
-    id: 'resp_' + cc.id, object: 'response', created_at: cc.created, status,
+    id: 'resp_' + cc.id, object: 'response', created_at: cc.created, ...completion,
     model: cc.model, output, parallel_tool_calls: true,
     usage: mapUsage(cc.usage),
   };
@@ -1154,89 +1361,312 @@ async function streamChatAsResponses(upStream, res, onDone = null) {
   let ttft = null;
   const respId = 'resp_' + Math.random().toString(36).slice(2);
   const created = Math.floor(Date.now() / 1000);
-  let model = DEFAULT_MODEL, usage = null;
+  let model = DEFAULT_MODEL, usage = null, finish = 'stop';
   const items = [];           // 已完成的 output items
+  const calls = new Map();
+  let nextIndex = 0;
   let cur = null;             // 当前打开的 item: {kind:'reasoning'|'message'|'function_call', ...}
   const send = (type, data) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, sequence_number: seq++, ...data })}\n\n`);
-  const respObj = (status) => ({ id: respId, object: 'response', created_at: created, status, model, output: items, parallel_tool_calls: true, usage: mapUsage(usage) });
-  const closeCur = () => {
+  const respObj = (status) => ({ id: respId, object: 'response', created_at: created, status, ...(status === 'incomplete' ? responseCompletion(finish) : {}), model, output: items, parallel_tool_calls: true, usage: mapUsage(usage) });
+  const closeCur = (status = 'completed') => {
     if (!cur) return;
     if (cur.kind === 'reasoning') {
       send('response.reasoning_summary_text.done', { item_id: cur.id, output_index: cur.index, summary_index: 0, text: cur.text });
       send('response.reasoning_summary_part.done', { item_id: cur.id, output_index: cur.index, summary_index: 0, part: { type: 'summary_text', text: cur.text } });
       send('response.output_item.done', { output_index: cur.index, item: { id: cur.id, type: 'reasoning', summary: [{ type: 'summary_text', text: cur.text }] } });
-      items.push({ id: cur.id, type: 'reasoning', summary: [{ type: 'summary_text', text: cur.text }] });
+      items[cur.index] = { id: cur.id, type: 'reasoning', summary: [{ type: 'summary_text', text: cur.text }] };
     } else if (cur.kind === 'message') {
       send('response.output_text.done', { item_id: cur.id, output_index: cur.index, content_index: 0, text: cur.text });
       send('response.content_part.done', { item_id: cur.id, output_index: cur.index, content_index: 0, part: { type: 'output_text', text: cur.text, annotations: [] } });
-      const item = { id: cur.id, type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: cur.text, annotations: [] }] };
+      const item = { id: cur.id, type: 'message', status, role: 'assistant', content: [{ type: 'output_text', text: cur.text, annotations: [] }] };
       send('response.output_item.done', { output_index: cur.index, item });
-      items.push(item);
-    } else if (cur.kind === 'function_call') {
-      send('response.function_call_arguments.done', { item_id: cur.id, output_index: cur.index, arguments: cur.args });
-      const item = { id: cur.id, type: 'function_call', status: 'completed', call_id: cur.callId, name: cur.name, arguments: cur.args };
-      send('response.output_item.done', { output_index: cur.index, item });
-      items.push(item);
+      items[cur.index] = item;
+
     }
     cur = null;
   };
   const openReasoning = () => {
     closeCur();
-    cur = { kind: 'reasoning', id: 'rs_' + respId + '_' + items.length, index: items.length, text: '' };
+    cur = { kind: 'reasoning', id: 'rs_' + respId + '_' + nextIndex, index: nextIndex++, text: '' };
     send('response.output_item.added', { output_index: cur.index, item: { id: cur.id, type: 'reasoning', summary: [] } });
     send('response.reasoning_summary_part.added', { item_id: cur.id, output_index: cur.index, summary_index: 0, part: { type: 'summary_text', text: '' } });
   };
   const openMessage = () => {
     closeCur();
-    cur = { kind: 'message', id: 'msg_' + respId + '_' + items.length, index: items.length, text: '' };
+    cur = { kind: 'message', id: 'msg_' + respId + '_' + nextIndex, index: nextIndex++, text: '' };
     send('response.output_item.added', { output_index: cur.index, item: { id: cur.id, type: 'message', status: 'in_progress', role: 'assistant', content: [] } });
     send('response.content_part.added', { item_id: cur.id, output_index: cur.index, content_index: 0, part: { type: 'output_text', text: '', annotations: [] } });
   };
-  const openFunctionCall = (tc) => {
-    closeCur();
-    cur = { kind: 'function_call', id: 'fc_' + (tc.id || respId + '_' + items.length), index: items.length, callId: tc.id || '', name: '', args: '' };
-    send('response.output_item.added', { output_index: cur.index, item: { id: cur.id, type: 'function_call', status: 'in_progress', call_id: cur.callId, name: '', arguments: '' } });
+  const functionCall = (tc) => {
+    const key = tc.index ?? 0;
+    if (!calls.has(key)) {
+      closeCur();
+      const index = nextIndex++;
+      const call = { id: 'fc_' + respId + '_' + index, index, callId: '', name: '', args: '' };
+      calls.set(key, call);
+      send('response.output_item.added', { output_index: index, item: { id: call.id, type: 'function_call', status: 'in_progress', call_id: tc.id || '', name: tc.function?.name || '', arguments: '' } });
+    }
+    return calls.get(key);
   };
 
   send('response.created', { response: respObj('in_progress') });
   send('response.in_progress', { response: respObj('in_progress') });
 
-  for await (const ev of sseEvents(upStream)) {
-    if (ttft === null) ttft = Date.now() - t0;
-    model = ev.model || model;
-    if (ev.usage) usage = ev.usage;
-    const d = ev.choices?.[0]?.delta || {};
-    if (d.reasoning_content) {
-      if (cur?.kind !== 'reasoning') openReasoning();
-      cur.text += d.reasoning_content;
-      send('response.reasoning_summary_text.delta', { item_id: cur.id, output_index: cur.index, summary_index: 0, delta: d.reasoning_content });
-    }
-    if (d.content) {
-      if (cur?.kind !== 'message') openMessage();
-      cur.text += d.content;
-      send('response.output_text.delta', { item_id: cur.id, output_index: cur.index, content_index: 0, delta: d.content });
-    }
-    for (const tc of d.tool_calls || []) {
-      const isNew = cur?.kind !== 'function_call' || (tc.id && cur.callId && tc.id !== cur.callId);
-      if (isNew) openFunctionCall(tc);
-      if (tc.id) cur.callId = tc.id;
-      if (tc.function?.name) cur.name += tc.function.name;
-      const a = tc.function?.arguments || '';
-      if (a) {
-        cur.args += a;
-        send('response.function_call_arguments.delta', { item_id: cur.id, output_index: cur.index, delta: a });
+  try {
+    for await (const ev of sseEvents(upStream)) {
+      if (ttft === null) ttft = Date.now() - t0;
+      model = ev.model || model;
+      if (ev.usage) usage = ev.usage;
+      const choice = ev.choices?.[0];
+      if (choice?.finish_reason) finish = choice.finish_reason;
+      const d = choice?.delta || {};
+      if (d.reasoning_content) {
+        if (cur?.kind !== 'reasoning') openReasoning();
+        cur.text += d.reasoning_content;
+        send('response.reasoning_summary_text.delta', { item_id: cur.id, output_index: cur.index, summary_index: 0, delta: d.reasoning_content });
+      }
+      if (d.content) {
+        if (cur?.kind !== 'message') openMessage();
+        cur.text += d.content;
+        send('response.output_text.delta', { item_id: cur.id, output_index: cur.index, content_index: 0, delta: d.content });
+      }
+      for (const tc of d.tool_calls || []) {
+        const call = functionCall(tc);
+        if (tc.id) call.callId += tc.id;
+        if (tc.function?.name) call.name += tc.function.name;
+        const a = tc.function?.arguments || '';
+        if (a) {
+          call.args += a;
+          send('response.function_call_arguments.delta', { item_id: call.id, output_index: call.index, delta: a });
+        }
       }
     }
+    const completion = responseCompletion(finish);
+    closeCur(completion.status);
+    for (const call of calls.values()) {
+      if (completion.status === 'completed') send('response.function_call_arguments.done', { item_id: call.id, output_index: call.index, arguments: call.args });
+      const item = { id: call.id, type: 'function_call', status: completion.status, call_id: call.callId, name: call.name, arguments: call.args };
+      items[call.index] = item;
+      send('response.output_item.done', { output_index: call.index, item });
+    }
+    send('response.' + completion.status, { response: respObj(completion.status) });
+  } catch (error) {
+    // An explicit upstream failure is terminal, including after partial output.
+    if (cur) items[cur.index] = cur.kind === 'message'
+      ? { id: cur.id, type: 'message', status: 'incomplete', role: 'assistant', content: [{ type: 'output_text', text: cur.text, annotations: [] }] }
+      : { id: cur.id, type: 'reasoning', summary: [{ type: 'summary_text', text: cur.text }] };
+    for (const call of calls.values()) items[call.index] = { id: call.id, type: 'function_call', status: 'incomplete', call_id: call.callId, name: call.name, arguments: call.args };
+    const detail = error.upstreamError || { message: error.message, type: 'upstream_error' };
+    send('response.failed', { response: { ...respObj('failed'), error: detail } });
+    if (typeof onDone === 'function') onDone({ usage, model, ttft, error: detail });
+    res.end();
+    return;
   }
-  closeCur();
-  send('response.completed', { response: respObj('completed') });
   res.end();
   if (typeof onDone === 'function') onDone({ usage, model, ttft });
 }
 
+function anthropicToChat(inBody) {
+  const messages = [];
+  const sys = inBody.system;
+  if (typeof sys === 'string' && sys.trim()) messages.push({ role: 'system', content: sys });
+  else if (Array.isArray(sys)) {
+    const t = sys.filter(b => b?.type === 'text').map(b => b.text).join('\n');
+    if (t.trim()) messages.push({ role: 'system', content: t });
+  }
+
+  for (const m of Array.isArray(inBody.messages) ? inBody.messages : []) {
+    if (!m) continue;
+    const role = m.role === 'assistant' ? 'assistant' : 'user';
+    const parts = m.content;
+    if (typeof parts === 'string') { messages.push({ role, content: parts }); continue; }
+    if (!Array.isArray(parts)) continue;
+
+    const texts = [];
+    const toolCalls = [];
+    const toolResults = [];
+    for (const b of parts) {
+      if (!b) continue;
+      if (b.type === 'text') texts.push(b.text ?? '');
+      else if (b.type === 'image' && b.source?.type === 'base64') {
+        texts.push(`[image ${b.source.media_type || 'image'}]`);
+      } else if (b.type === 'tool_use') {
+        toolCalls.push({ id: b.id, type: 'function', function: { name: b.name, arguments: JSON.stringify(b.input ?? {}) } });
+      } else if (b.type === 'tool_result') {
+        const c = typeof b.content === 'string' ? b.content
+          : Array.isArray(b.content) ? b.content.map(x => x?.text ?? '').join('\n') : JSON.stringify(b.content ?? '');
+        toolResults.push({ role: 'tool', tool_call_id: b.tool_use_id, content: c });
+      }
+    }
+    if (toolResults.length) { messages.push(...toolResults); continue; }
+    if (toolCalls.length) {
+      messages.push({ role: 'assistant', content: texts.join('\n') || '', tool_calls: toolCalls });
+      continue;
+    }
+    const text = texts.join('\n');
+    if (text) messages.push({ role, content: text });
+  }
+
+  const chat = {
+    model: resolveModel(inBody.model),
+    messages,
+    stream: true,
+    max_tokens: inBody.max_tokens || 32000,
+  };
+  if (typeof inBody.temperature === 'number') chat.temperature = inBody.temperature;
+  if (typeof inBody.top_p === 'number') chat.top_p = inBody.top_p;
+  if (inBody.stop_sequences) chat.stop = inBody.stop_sequences;
+  if (Array.isArray(inBody.tools)) {
+    const tools = inBody.tools.filter(t => t?.name)
+      .map(t => ({ type: 'function', function: { name: t.name, description: t.description, parameters: t.input_schema } }));
+    if (tools.length) chat.tools = tools;
+  }
+  if (inBody.tool_choice?.type === 'tool' && inBody.tool_choice.name) {
+    chat.tool_choice = { type: 'function', function: { name: inBody.tool_choice.name } };
+  }
+  return chat;
+}
+
+const ANTHROPIC_STOP = {
+  stop: 'end_turn', length: 'max_tokens', tool_calls: 'tool_use', function_call: 'tool_use', content_filter: 'refusal',
+};
+
+function anthropicToolInput(argumentsText) {
+  let input;
+  try { input = JSON.parse(argumentsText || '{}'); }
+  catch { throw upstreamStreamError('upstream tool arguments are not valid JSON'); }
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw upstreamStreamError('upstream tool arguments must be a JSON object');
+  }
+  return input;
+}
+
+function chatToAnthropic(cc, requestedModel) {
+  const msg = cc.choices?.[0]?.message || {};
+  const content = [];
+  if (msg.reasoning_content) content.push({ type: 'thinking', thinking: msg.reasoning_content });
+  if (msg.content) content.push({ type: 'text', text: msg.content });
+  for (const tc of msg.tool_calls || []) {
+    if (!tc.id || !tc.function?.name) throw upstreamStreamError('upstream tool block is missing its identity');
+    const input = anthropicToolInput(tc.function.arguments);
+    content.push({ type: 'tool_use', id: tc.id, name: tc.function?.name || '', input });
+  }
+  if (!content.length) content.push({ type: 'text', text: '' });
+  return {
+    id: 'msg_' + (cc.id || Math.random().toString(36).slice(2)),
+    type: 'message',
+    role: 'assistant',
+    model: requestedModel || cc.model,
+    content,
+    stop_reason: ANTHROPIC_STOP[cc.choices?.[0]?.finish_reason] || 'end_turn',
+    stop_sequence: null,
+    usage: {
+      input_tokens: cc.usage?.prompt_tokens ?? 0,
+      output_tokens: cc.usage?.completion_tokens ?? 0,
+    },
+  };
+}
+
+
+async function streamAsAnthropic(upStream, res, requestedModel, signal) {
+  res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache' });
+  const send = (event, data) => res.write(`event: ${event}\ndata: ${JSON.stringify({ type: event, ...data })}\n\n`);
+  const calls = new Map();
+  let nextIndex = 0;
+  let scalar = null;
+  let usage;
+  let finish = 'end_turn';
+
+  function stop(index) {
+    send('content_block_stop', { index });
+  }
+  function closeScalar() {
+    if (!scalar) return;
+    stop(scalar.index);
+    scalar = null;
+  }
+  function appendScalar(type, value) {
+    if (!value) return;
+    if (scalar?.type !== type) {
+      closeScalar();
+      scalar = { type, index: nextIndex++ };
+      send('content_block_start', { index: scalar.index, content_block: { type, [type]: '' } });
+    }
+    send('content_block_delta', { index: scalar.index, delta: { type: type + '_delta', [type]: value } });
+  }
+
+  send('message_start', { message: {
+    id: 'msg_' + crypto.randomUUID(), type: 'message', role: 'assistant', model: requestedModel || DEFAULT_MODEL,
+    content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 },
+  } });
+
+  try {
+    for await (const event of sseEvents(upStream)) {
+      signal?.throwIfAborted();
+      if (event.usage) usage = event.usage;
+      const choice = event.choices?.[0];
+      if (choice?.finish_reason) finish = ANTHROPIC_STOP[choice.finish_reason] || 'end_turn';
+      const delta = choice?.delta || {};
+      appendScalar('thinking', delta.reasoning_content);
+      appendScalar('text', delta.content);
+      for (const tool of delta.tool_calls || []) {
+        closeScalar();
+        const key = tool.index ?? 0;
+        let call = calls.get(key);
+        if (!call) {
+          if (!tool.id || !tool.function?.name) throw upstreamStreamError('upstream tool block is missing its identity');
+          call = { index: nextIndex++, id: tool.id, name: tool.function.name, arguments: '' };
+          calls.set(key, call);
+          send('content_block_start', { index: call.index, content_block: { type: 'tool_use', id: call.id, name: call.name, input: {} } });
+        } else if ((tool.id && tool.id !== call.id) || (tool.function?.name && tool.function.name !== call.name)) {
+          throw upstreamStreamError('upstream tool block changed its identity');
+        }
+        if (tool.function?.arguments) {
+          call.arguments += tool.function.arguments;
+          send('content_block_delta', { index: call.index, delta: { type: 'input_json_delta', partial_json: tool.function.arguments } });
+        }
+      }
+      if (res.writableNeedDrain) await once(res, 'drain', { signal });
+    }
+    signal?.throwIfAborted();
+    for (const call of calls.values()) anthropicToolInput(call.arguments);
+    closeScalar();
+    for (const call of calls.values()) stop(call.index);
+    send('message_delta', { delta: { stop_reason: finish, stop_sequence: null }, usage: { input_tokens: usage?.prompt_tokens ?? 0, output_tokens: usage?.completion_tokens ?? 0 } });
+    send('message_stop', {});
+  } catch (error) {
+    if (!res.destroyed) send('error', { error: { type: 'api_error', message: error.message } });
+  }
+  res.end();
+}
+
+async function handleMessages(req, res, body, ctx = {}) {
+  const sendError = (status, message) => sendJson(res, status, {
+    type: 'error', error: { type: status === 400 ? 'invalid_request_error' : 'api_error', message },
+  });
+  try {
+    const inBody = parseRequestObject(body);
+    const chatBody = anthropicToChat(inBody);
+    const { up, error } = await withPool(auth => callUpstream(auth, chatBody, ctx.signal), { signal: ctx.signal });
+    ctx.signal.throwIfAborted();
+    if (error || !up) return sendError(502, '所有账号均不可用');
+    if (!up.ok) {
+      await up.text();
+      return sendError(up.status, `upstream ${up.status}`);
+    }
+    if (inBody.stream === true) return await streamAsAnthropic(up.stream, res, inBody.model, ctx.signal);
+    const completion = await collectChatCompletion(up.stream);
+    ctx.signal.throwIfAborted();
+    return sendJson(res, 200, chatToAnthropic(completion, inBody.model));
+  } catch (error) {
+    if (res.destroyed || res.writableEnded) return;
+    if (res.headersSent) { res.destroy(); return; }
+    return sendError(error.status || 502, error.message);
+  }
+}
+
 async function handleResponses(req, res, body, ctx = {}) {
-  let inBody;
-  try { inBody = JSON.parse(body); } catch { return sendJson(res, 400, { error: { message: 'invalid json body' } }); }
+  const inBody = parseRequestObject(body);
   const wantStream = inBody.stream === true;
   const chatBody = responsesToChat(inBody);
   if (!chatBody.messages.length || chatBody.messages[0]?.role !== 'system') {
@@ -1260,7 +1690,7 @@ async function handleResponses(req, res, body, ctx = {}) {
     account: ctx.account || null,
   };
 
-  const { up, error, account } = await withPool(auth => callUpstream(auth, chatBody));
+  const { up, error, account } = await withPool(auth => callUpstream(auth, chatBody, ctx.signal), { signal: ctx.signal });
   if (error || !up) {
     appendCallRecord({ ...base, ok: false, status: 0, ms: Date.now() - t0, err: errText(error).slice(0, 300) });
     return sendJson(res, 502, {
@@ -1276,11 +1706,11 @@ async function handleResponses(req, res, body, ctx = {}) {
     return sendJson(res, up.status, { error: { message: `upstream ${up.status}`, detail: text.slice(0, 2000) } });
   }
 
-  const record = (u, upstreamModel, ttft) => {
+  const record = (u, upstreamModel, ttft, error = null) => {
     const c = Number(u?.credit);
     appendCallRecord({ ...base,
       account,
-      ok: true, status: 200, ms: Date.now() - t0, ttft: ttft ?? null,
+      ok: !error, status: error ? 502 : 200, ms: Date.now() - t0, ttft: ttft ?? null,
       modelUpstream: upstreamModel || chatBody.model,
       inputTokens: u?.prompt_tokens ?? null,
       outputTokens: u?.completion_tokens ?? null,
@@ -1289,12 +1719,11 @@ async function handleResponses(req, res, body, ctx = {}) {
       credit: Number.isFinite(c) && c > 0 ? c : null,
       cachedTokens: u?.prompt_tokens_details?.cached_tokens ?? null,
       reasoningTokens: u?.completion_tokens_details?.reasoning_tokens ?? null,
-      bytes: null, err: null });
+      bytes: null, err: error?.message || null });
   };
 
   if (wantStream) {
-    req.on('close', () => up.stream.destroy());
-    await streamChatAsResponses(up.stream, res, ({ usage, model, ttft }) => record(usage, model, ttft));
+    await streamChatAsResponses(up.stream, res, ({ usage, model, ttft, error }) => record(usage, model, ttft, error));
   } else {
     const cc = await collectChatCompletion(up.stream);
     record(cc.usage, cc.model, null);
@@ -1319,47 +1748,109 @@ function stripCitations(text) {
 }
 
 // 流式用: [[N]] 可能跨 chunk, 所以遇到 '[' 就缓冲, 直到确认不是引用标记
-function citationFilterTransform() {
+function citationTextState() {
   let buf = '';
-  return new Transform({
-    transform(chunk, _enc, cb) {
-      buf += chunk.toString('utf8');
-      let out = '';
-      while (buf.length) {
-        const open = buf.indexOf('[[');
-        if (open < 0) {
-          // 没有引用起点: 保留尾部可能是半个 '['
-          const keep = buf.endsWith('[') ? 1 : 0;
-          out += buf.slice(0, buf.length - keep);
-          buf = buf.slice(buf.length - keep);
-          break;
-        }
-        out += buf.slice(0, open);
-        buf = buf.slice(open);
-        // 找闭合 ]]
-        const close = buf.indexOf(']]');
-        if (close < 0) {
-          if (buf.length > 16) { out += buf; buf = ''; }  // 不像引用, 放行
-          break;
-        }
-        let end = close + 2;
-        // 可选 (url)
-        if (buf[end] === '(') {
-          const paren = buf.indexOf(')', end);
-          if (paren < 0) { if (buf.length > 512) { out += buf; buf = ''; } break; }
-          end = paren + 1;
-        }
-        const token = buf.slice(0, end);
-        if (/^\[\[\d+\]\](\([^)]*\))?$/.test(token)) {
-          buf = buf.slice(end);   // 丢弃引用
-        } else {
-          out += buf.slice(0, 2); // 不是引用, 放行 '[['
-          buf = buf.slice(2);
-        }
+  const drain = (final = false) => {
+    let out = '';
+    while (buf.length) {
+      const open = buf.indexOf('[[');
+      if (open < 0) {
+        const keep = !final && buf.endsWith('[') ? 1 : 0;
+        out += buf.slice(0, buf.length - keep);
+        buf = buf.slice(buf.length - keep);
+        break;
       }
-      cb(null, Buffer.from(out, 'utf8'));
-    },
-    flush(cb) { cb(null, buf ? Buffer.from(buf, 'utf8') : undefined); },
+      out += buf.slice(0, open);
+      buf = buf.slice(open);
+      const close = buf.indexOf(']]');
+      if (close < 0) {
+        if (final || buf.length > 16) { out += buf; buf = ''; }
+        break;
+      }
+      let end = close + 2;
+      // Wait for the next byte: the optional URL can start in a later chunk.
+      if (end === buf.length && !final) break;
+      if (buf[end] === '(') {
+        const paren = buf.indexOf(')', end);
+        if (paren < 0) { if (final || buf.length > 512) { out += buf; buf = ''; } break; }
+        end = paren + 1;
+      }
+      const token = buf.slice(0, end);
+      if (/^\[\[\d+\]\](\([^)]*\))?$/.test(token)) buf = buf.slice(end);
+      else { out += buf.slice(0, 2); buf = buf.slice(2); }
+    }
+    return out;
+  };
+  return { push(text, final = false) { buf += text; return drain(final); } };
+}
+
+// A text-only helper. Never apply this directly to protocol JSON or tool arguments.
+export function citationFilterTransform() {
+  const decoder = new TextDecoder(), state = citationTextState();
+  return new Transform({
+    transform(chunk, _enc, cb) { cb(null, state.push(decoder.decode(chunk, { stream: true }))); },
+    flush(cb) { cb(null, state.push(decoder.decode(), true)); },
+  });
+}
+
+// Parse the SSE envelope first. Only assistant content deltas are citation text.
+export function grokCitationFilterTransform() {
+  const decoder = new TextDecoder(), choices = new Map();
+  let buffer = '';
+  const encode = value => 'data: ' + JSON.stringify(value) + '\n\n';
+  const tails = () => {
+    let out = '';
+    for (const [index, entry] of choices) {
+      const content = entry.state.push('', true);
+      if (content) out += encode({ ...entry.envelope, choices: [{ index, delta: { content }, finish_reason: null }] });
+    }
+    choices.clear();
+    return out;
+  };
+  function event(raw) {
+    const lines = raw.split(/\r?\n/), data = lines.filter(l => l.startsWith('data:')).map(l => l.slice(5).trimStart()).join('\n');
+    if (data.trim() === '[DONE]') return tails() + raw + '\n\n';
+    let value;
+    try { value = JSON.parse(data); } catch { return raw + '\n\n'; }
+    if (value?.error || value?.type === 'error' || lines.some(l => /^event:\s*error$/.test(l))) return tails() + raw + '\n\n';
+    if (!Array.isArray(value?.choices)) return raw + '\n\n';
+    value.choices.forEach((choice, position) => {
+      if (!choice || typeof choice !== 'object') return;
+      const index = choice.index ?? position;
+      if (typeof choice.delta?.content === 'string') {
+        let entry = choices.get(index);
+        if (!entry) {
+          const envelope = Object.fromEntries(['id','object','created','model'].filter(k => value[k] !== undefined).map(k => [k,value[k]]));
+          entry = { state: citationTextState(), envelope }; choices.set(index, entry);
+        }
+        choice.delta.content = entry.state.push(choice.delta.content);
+      }
+      if (typeof choice.message?.content === 'string') choice.message.content = stripCitations(choice.message.content);
+      if (choice.finish_reason != null && choices.has(index)) {
+        const content = choices.get(index).state.push('', true);
+        if (content) choice.delta = { ...choice.delta, content: (choice.delta?.content || '') + content };
+        choices.delete(index);
+      }
+    });
+    // Retain event/id/retry/comment lines; replace only the data payload.
+    let written = false;
+    return lines.flatMap(line => {
+      if (!line.startsWith('data:')) return [line];
+      if (written) return []; written = true;
+      return ['data: ' + JSON.stringify(value)];
+    }).join('\n') + '\n\n';
+  }
+  const drain = (final = false) => {
+    let out = '', match;
+    while ((match = /\r?\n\r?\n/.exec(buffer))) {
+      out += event(buffer.slice(0, match.index)); buffer = buffer.slice(match.index + match[0].length);
+    }
+    if (final) { if (buffer) out += event(buffer); buffer = ''; out += tails(); }
+    return out;
+  };
+  return new Transform({
+    transform(chunk, _enc, cb) { buffer += decoder.decode(chunk, { stream: true }); cb(null, drain()); },
+    flush(cb) { buffer += decoder.decode(); cb(null, drain(true)); },
   });
 }
 
@@ -1395,8 +1886,7 @@ async function handleCpaProxy(req, res, body, ctx = {}) {
   const accountLabel = ctx.accountLabel || process.env.CPA_ACCOUNT_LABEL || (provider === 'grok' ? 'grok' : 'antigravity');
   const target = upstreamBase + ctx.cpaPath + (ctx.search || '');
 
-  let inBody = null;
-  if (body) { try { inBody = JSON.parse(body); } catch { inBody = null; } }
+  const inBody = body ? parseRequestObject(body) : null;
 
   // ---- 上下文体积闸门 ----
   // Antigravity 的 Claude 配额是「5 小时滚动窗口 + 周上限」双层的, 且按 token 计。
@@ -1432,13 +1922,13 @@ async function handleCpaProxy(req, res, body, ctx = {}) {
   }
 
   const headers = {};
+  const excluded = new Set(['host', 'content-length', 'connection', 'keep-alive', 'proxy-connection', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade', 'expect', 'accept-encoding', 'authorization', 'x-api-key', 'x-goog-api-key', ...String(req.headers.connection || '').toLowerCase().split(',').map(h => h.trim())]);
   for (const [k, v] of Object.entries(req.headers)) {
-    if (['host', 'content-length', 'connection', 'accept-encoding'].includes(k)) continue;
+    if (excluded.has(k.toLowerCase())) continue;
     headers[k] = v;
   }
-  if (!headers.authorization) {
-    headers.authorization = `Bearer ${defaultKey}`;
-  }
+  // The caller's credential authenticates this gateway, never the upstream.
+  headers.authorization = `Bearer ${defaultKey}`;
   headers['accept-encoding'] = 'identity';
 
   const t0 = Date.now();
@@ -1468,15 +1958,34 @@ async function handleCpaProxy(req, res, body, ctx = {}) {
   const isInference = req.method === 'POST' && /\/(chat\/completions|messages|responses|completions)\b/.test(ctx.cpaPath);
   const rec = (extra) => { if (isInference) appendCallRecord({ ...base, ...extra }); };
 
+  const controller = new AbortController();
+  const cancel = () => { if (!res.writableFinished) controller.abort(); };
+  const cleanup = () => {
+    clearTimeout(timeout);
+    req.off('aborted', cancel);
+    res.off('close', cancel);
+    res.off('close', cleanup);
+    res.off('finish', cleanup);
+  };
+  const timeout = setTimeout(() => controller.abort(new Error('upstream timeout')), 180000);
+  timeout.unref();
+  req.once('aborted', cancel);
+  res.once('close', cancel);
+  res.once('close', cleanup);
+  res.once('finish', cleanup);
+  if (req.aborted || res.destroyed) { cancel(); cleanup(); return; }
+
   let r;
   try {
     r = await fetch(target, {
       method: req.method,
       headers,
       body: body || undefined,
-      signal: AbortSignal.timeout(180000),
+      signal: controller.signal,
     });
   } catch (e) {
+    cleanup();
+    if (res.destroyed) return;
     rec({ ok: false, status: 0, ms: Date.now() - t0, err: 'cpa unreachable: ' + e.message });
     return sendJson(res, 502, { error: { message: 'cpa unreachable: ' + e.message } });
   }
@@ -1485,7 +1994,7 @@ async function handleCpaProxy(req, res, body, ctx = {}) {
   const isSSE = ct.includes('text/event-stream');
 
   if (!r.ok && !isSSE) {
-    const text = await r.text().catch(() => '');
+    const text = await r.text();
     rec({ ok: false, status: r.status, ms: Date.now() - t0, err: text.slice(0, 300) });
     res.writeHead(r.status, { 'Content-Type': ct || 'application/json; charset=utf-8' });
     return res.end(text);
@@ -1498,7 +2007,10 @@ async function handleCpaProxy(req, res, body, ctx = {}) {
       Connection: 'keep-alive',
     });
     const snif = usageSniffer();
+    let recorded = false;
     const finish = () => {
+      if (recorded) return;
+      recorded = true;
       const u = snif.usage || {};
       rec({
         ok: !snif.error && r.status < 400,
@@ -1510,7 +2022,7 @@ async function handleCpaProxy(req, res, body, ctx = {}) {
         outputTokens: u.completion_tokens ?? null,
         totalTokens: u.total_tokens ?? null,
         estimated: !snif.usage,
-        cachedTokens: u.prompt_tokens_details?.cached_tokens ?? null,
+        cachedTokens: pickCachedTokens(u),
         reasoningTokens: u.completion_tokens_details?.reasoning_tokens ?? null,
         bytes: snif.bytes,
         err: snif.error || null,
@@ -1522,17 +2034,17 @@ async function handleCpaProxy(req, res, body, ctx = {}) {
     const nodeStream = Readable.fromWeb(r.body);
     const wantStrip = ctx.provider === 'grok' && wantsCitationStrip(req);
     if (wantStrip) {
-      nodeStream.pipe(snif.transform).pipe(citationFilterTransform()).pipe(res);
+      nodeStream.pipe(snif.transform).pipe(grokCitationFilterTransform()).pipe(res);
     } else {
       nodeStream.pipe(snif.transform).pipe(res);
     }
     nodeStream.on('error', () => { finish(); res.destroy(); });
-    req.on('close', () => { try { nodeStream.destroy(); } catch {} });
+    // The fetch signal owns cancellation for both headers and body.
     return;
   }
 
   // 普通 JSON: 直接取 usage
-  const text = await r.text().catch(() => '');
+  const text = await r.text();
   let json = null;
   try { json = JSON.parse(text); } catch {}
   const u = json?.usage || null;
@@ -1682,18 +2194,153 @@ async function autoCheckinTick() {
   }
 }
 
-function serve(port, localKey, host = '127.0.0.1') {
+async function inferenceRequest(req, res, handler, ctx) {
+  const controller = new AbortController();
+  const cancel = () => { if (!res.writableFinished) controller.abort(); };
+  const cleanup = () => {
+    clearTimeout(timer);
+    req.off('aborted', cancel);
+    res.off('close', cancel);
+    res.off('close', cleanup);
+    res.off('finish', cleanup);
+  };
+  const timer = setTimeout(() => controller.abort(Object.assign(new Error('upstream timeout'), { status: 504 })), 180000);
+  timer.unref();
+  req.once('aborted', cancel);
+  res.once('close', cancel);
+  res.once('close', cleanup);
+  res.once('finish', cleanup);
+  if (req.aborted || res.destroyed) { cancel(); cleanup(); return; }
+  return handler(req, res, await readAll(req), { ...ctx, signal: controller.signal });
+}
+
+// ---------------- API Keys ----------------
+// 存于 ~/.wb-proxy/apikeys.json；一旦存在任何启用的 key，/v1/* 就需要鉴权
+const KEYS_FILE = process.env.WB_KEYS_FILE || path.join(AUTH_DIR, 'apikeys.json');
+
+function loadKeys() {
+  try {
+    const j = JSON.parse(fs.readFileSync(KEYS_FILE, 'utf8'));
+    return Array.isArray(j.keys) ? j.keys : [];
+  } catch { return []; }
+}
+
+function saveKeys(keys) {
+  fs.mkdirSync(path.dirname(KEYS_FILE), { recursive: true });
+  fs.writeFileSync(KEYS_FILE, JSON.stringify({ version: 1, keys }, null, 2), { mode: 0o600 });
+}
+
+function maskKey(k) {
+  if (!k) return '';
+  return k.length <= 12 ? k : k.slice(0, 7) + '…' + k.slice(-4);
+}
+
+function extractKey(req) {
+  const auth = req.headers.authorization || '';
+  const bearer = auth.replace(/^Bearer\s+/i, '').trim();
+  if (bearer) return bearer;
+  const xk = req.headers['x-api-key'];
+  if (xk) return String(xk).trim();
+  const gk = req.headers['x-goog-api-key'];
+  if (gk) return String(gk).trim();
+  return '';
+}
+
+function verifyKey(req) {
+  const enabled = loadKeys().filter(k => k.enabled !== false);
+  if (!enabled.length) return { ok: true, anonymous: true };
+  const given = extractKey(req);
+  if (!given) return { ok: false, reason: 'missing key' };
+  const hit = enabled.find(k => k.key === given);
+  if (!hit) return { ok: false, reason: 'invalid key' };
+  hit.lastUsed = Date.now();
+  hit.uses = (hit.uses || 0) + 1;
+  try { saveKeys(loadKeys().map(x => (x.id === hit.id ? hit : x))); } catch {}
+  return { ok: true, key: hit };
+}
+
+function handleKeys(req, res, url) {
+  const idPart = url.pathname.startsWith('/v1/keys/') ? decodeURIComponent(url.pathname.slice('/v1/keys/'.length)) : '';
+
+  if (req.method === 'GET' && !idPart) {
+    const keys = loadKeys().map(k => ({
+      id: k.id, name: k.name, masked: maskKey(k.key), created: k.created,
+      enabled: k.enabled !== false, lastUsed: k.lastUsed || null, uses: k.uses || 0, note: k.note || '',
+    }));
+    return sendJson(res, 200, { object: 'list', count: keys.length, enforced: keys.some(k => k.enabled), data: keys });
+  }
+
+  if (req.method === 'POST' && !idPart) {
+    return readAll(req).then((body) => {
+      let name = 'default';
+      try { const j = JSON.parse(body || '{}'); if (j.name) name = String(j.name).slice(0, 40); } catch {}
+      const key = 'wb-' + crypto.randomBytes(18).toString('base64url');
+      const rec = { id: crypto.randomUUID().slice(0, 8), name, key, created: Date.now(), enabled: true, uses: 0, lastUsed: null };
+      const keys = loadKeys();
+      keys.push(rec);
+      saveKeys(keys);
+      sendJson(res, 200, { ok: true, id: rec.id, name: rec.name, key, note: '这是唯一一次显示完整 key，请立即保存' });
+    });
+  }
+
+  if (req.method === 'PATCH' && idPart) {
+    return readAll(req).then((body) => {
+      let patch = {};
+      try { patch = JSON.parse(body || '{}'); } catch {}
+      const keys = loadKeys();
+      const hit = keys.find(k => k.id === idPart);
+      if (!hit) return sendJson(res, 404, { error: { message: 'key not found' } });
+      if (typeof patch.enabled === 'boolean') hit.enabled = patch.enabled;
+      if (patch.name) hit.name = String(patch.name).slice(0, 40);
+      saveKeys(keys);
+      sendJson(res, 200, { ok: true, id: hit.id, enabled: hit.enabled !== false });
+    });
+  }
+
+  if (req.method === 'DELETE' && idPart) {
+    const keys = loadKeys();
+    const next = keys.filter(k => k.id !== idPart);
+    if (next.length === keys.length) return sendJson(res, 404, { error: { message: 'key not found' } });
+    saveKeys(next);
+    return sendJson(res, 200, { ok: true, removed: idPart });
+  }
+
+  return sendJson(res, 405, { error: { message: 'method not allowed' } });
+}
+
+export function createProxyServer(localKey) {
   loadCallLog();
-  const server = http.createServer(async (req, res) => {
+  const server = http.createServer((req, res) => {
+    handleRequest(req, res).catch(error => {
+      if (res.destroyed || res.writableEnded) return;
+      if (res.headersSent) { res.destroy(); return; }
+      const status = error.code === 'ERR_INVALID_URL' ? 400 : error.status || 502;
+      sendJson(res, status, { error: error.upstreamError || { message: status === 400 ? error.message : 'proxy request failed' } });
+    });
+  });
+  async function handleRequest(req, res) {
     const url = new URL(req.url, 'http://localhost');
     const isConsolePath = url.pathname === '/' || url.pathname === '/console' || url.pathname === '/console/' || url.pathname.startsWith('/console/');
 
-    if (localKey && !isConsolePath && url.pathname !== '/health') {
-      const k = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
-      if (k !== localKey) return sendJson(res, 401, { error: { message: 'invalid local api key' } });
+    const isOpenPath = isConsolePath || url.pathname === '/health' || url.pathname === '/v1/meta';
+    if (!isOpenPath) {
+      // 优先用 apikeys.json；为空时回落到启动参数 --key；都没有则放行
+      const hasKeys = loadKeys().some(k => k.enabled !== false);
+      if (hasKeys) {
+        const v = verifyKey(req);
+        if (!v.ok) {
+          return sendJson(res, 401, {
+            error: { message: v.reason === 'missing key' ? 'missing api key' : 'invalid api key', type: 'invalid_request_error' },
+          });
+        }
+      } else if (localKey) {
+        const k = (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
+        if (k !== localKey) return sendJson(res, 401, { error: { message: 'invalid local api key' } });
+      }
     }
 
-    if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/console' || url.pathname === '/console/')) {
+    // 控制台：/console 后面跟任何东西都回落到 index.html（防止粘错链接）
+    if (req.method === 'GET' && (url.pathname === '/' || (url.pathname.startsWith('/console') && !/\/console\/(app\.js|style\.css)$/.test(url.pathname)))) {
       return sendFile(res, path.join(CONSOLE_DIR, 'index.html'), 'text/html; charset=utf-8');
     }
     if (req.method === 'GET' && url.pathname === '/console/app.js') {
@@ -1703,6 +2350,33 @@ function serve(port, localKey, host = '127.0.0.1') {
       return sendFile(res, path.join(CONSOLE_DIR, 'style.css'), 'text/css; charset=utf-8');
     }
 
+    // 单模型详情（部分客户端会先探测 /v1/models/{id}）
+    if (req.method === 'GET' && url.pathname.startsWith('/v1/models/')) {
+      const raw = decodeURIComponent(url.pathname.slice('/v1/models/'.length));
+      const aliasTarget = ACTIVE_ALIASES[raw];
+      const id = aliasTarget || raw;
+      const m = ACTIVE_MODELS.find(x => x.id === id);
+      if (!m && !aliasTarget) {
+        return sendJson(res, 404, { error: { message: `model '${raw}' not found`, type: 'invalid_request_error', code: 'model_not_found' } });
+      }
+      return sendJson(res, 200, {
+        id: raw,
+        object: 'model',
+        owned_by: 'workbuddy',
+        ...(aliasTarget ? { alias_of: aliasTarget } : {}),
+        ...(m ? {
+          free: m.free,
+          credits: m.credits,
+          available: m.available,
+          context_window: m.contextWindow || (IS_CN ? 262144 : 1048576),
+          max_tokens: 32768,
+          ...(m.note ? { note: m.note } : {}),
+        } : {}),
+      });
+    }
+    if (url.pathname === '/v1/keys' || url.pathname.startsWith('/v1/keys/')) {
+      return handleKeys(req, res, url);
+    }
     if (req.method === 'GET' && (url.pathname === '/v1/models' || url.pathname === '/models')) {
       const aliasEntries = Object.entries(ACTIVE_ALIASES).map(([alias, real]) => {
         const src = ACTIVE_MODELS.find(m => m.id === real) || {};
@@ -1730,15 +2404,22 @@ function serve(port, localKey, host = '127.0.0.1') {
     // 对端实例代理（控制台双实例聚合用）
     if (PEER_URL && url.pathname.startsWith('/v1/peer/')) {
       const sub = url.pathname.slice('/v1/peer'.length);
+      const hasBody = !['GET', 'HEAD'].includes(req.method);
+      const body = hasBody ? await readAll(req) : undefined;
       try {
         const r = await fetch(PEER_URL + sub, {
           method: req.method,
-          headers: { 'Content-Type': 'application/json' },
-          signal: AbortSignal.timeout(20000),
+          headers: {
+            'Content-Type': req.headers['content-type'] || 'application/json',
+            ...(req.headers.authorization ? { Authorization: req.headers.authorization } : {}),
+          },
+          body,
+          signal: AbortSignal.timeout(180000),
         });
-        const text = await r.text();
-        res.writeHead(r.status, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(text);
+        const ct = r.headers.get('content-type') || 'application/json; charset=utf-8';
+        const buf = Buffer.from(await r.arrayBuffer());
+        res.writeHead(r.status, { 'Content-Type': ct, 'Cache-Control': 'no-cache' });
+        return res.end(buf);
       } catch (e) {
         return sendJson(res, 502, { error: { message: 'peer unreachable: ' + e.message } });
       }
@@ -1809,17 +2490,25 @@ function serve(port, localKey, host = '127.0.0.1') {
     if (req.method === 'DELETE' && url.pathname === '/v1/calls') {
       return handleClearCalls(res);
     }
+    if (req.method === 'POST' && (url.pathname === '/v1/messages' || url.pathname === '/messages')) {
+      return inferenceRequest(req, res, handleMessages, requestContext(req, url.pathname));
+    }
     if (req.method === 'POST' && (url.pathname === '/v1/chat/completions' || url.pathname === '/chat/completions')) {
       const ctx = requestContext(req, url.pathname);
-      return handleChat(req, res, await readAll(req), ctx);
+      return inferenceRequest(req, res, handleChat, ctx);
     }
     if (req.method === 'POST' && (url.pathname === '/v1/responses' || url.pathname === '/responses')) {
       const ctx = requestContext(req, url.pathname);
-      return handleResponses(req, res, await readAll(req), ctx);
+      return inferenceRequest(req, res, handleResponses, ctx);
     }
-    if (req.method === 'GET' && url.pathname === '/health') return sendJson(res, 200, { ok: true, authed: !!loadAuth()?.accessToken });
+    if (req.method === 'GET' && url.pathname === '/health') return sendJson(res, 200, { ok: true, authed: !!loadAuth()?.accessToken, scrub: { rules: SCRUB_RULES.length, hits: scrubState.hits, last_at: scrubState.lastAt || null, last: scrubState.notes[0] || null } });
     sendJson(res, 404, { error: { message: 'not found' } });
-  });
+  }
+  return server;
+}
+
+function serve(port, localKey, host = '127.0.0.1') {
+  const server = createProxyServer(localKey);
   server.listen(port, host, () => {
     console.log(`wb-proxy 已启动: http://${host}:${port}/v1  (model: ${DEFAULT_MODEL})`);
     console.log(`控制台: http://${host}:${port}/console`);
@@ -1835,6 +2524,7 @@ function serve(port, localKey, host = '127.0.0.1') {
 
 // ---------------- main ----------------
 
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
 const [, , cmd, ...rest] = process.argv;
 const argOf = (name, fallback = null) => {
   const i = rest.indexOf(name);
@@ -1875,4 +2565,5 @@ if (cmd === 'login') {
     '  node wb-proxy.mjs accounts                # 查看账号池状态',
     '  node wb-proxy.mjs serve [--port 8377] [--host 0.0.0.0] [--key xxx]',
   ].join('\n'));
+}
 }

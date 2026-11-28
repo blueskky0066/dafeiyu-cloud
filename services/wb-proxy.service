@@ -6,12 +6,14 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=/opt/llm-gateway
-ExecStart=/usr/local/bin/node /opt/llm-gateway/wb-proxy.mjs serve --port 8377
+ExecStart=/usr/local/nodejs22/bin/node /opt/llm-gateway/wb-proxy.mjs serve --port 8377
 Restart=always
 RestartSec=5
-Environment=PATH=/usr/local/bin:/usr/bin:/bin
+Environment=PATH=/usr/local/nodejs22/bin:/usr/local/bin:/usr/bin:/bin
 Environment=WB_DEFAULT_MODEL=deepseek-v4.1-flash
 Environment=WB_AUTH_FILE=/opt/llm-gateway/auth/auth.json
+# Optional server-local Grok endpoint and upstream credential.
+EnvironmentFile=-/etc/dsh/grok-gateway.env
 StandardOutput=append:/opt/llm-gateway/logs/proxy.log
 StandardError=append:/opt/llm-gateway/logs/proxy.log
 

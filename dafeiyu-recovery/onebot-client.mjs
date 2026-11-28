@@ -3,12 +3,21 @@
 
 const RECONNECT_MIN = 2000
 const RECONNECT_MAX = 30000
+// Only side-effect-free actions can be replayed after an ambiguous HTTP failure.
+const RETRYABLE_READS = new Set([
+  'get_login_info', 'get_status', 'get_version_info', 'get_msg', 'get_forward_msg',
+  'get_friend_list', 'get_stranger_info', 'get_group_list', 'get_group_info',
+  'get_group_member_info', 'get_group_member_list', 'get_group_honor_info',
+  'get_group_root_files', 'get_group_files_by_folder', 'get_group_file_url',
+  'get_group_file_system_info', 'get_image', 'get_record', 'can_send_image', 'can_send_record',
+])
 
 export class OneBotError extends Error {
-  constructor(action, data) {
+  constructor(action, data, outcome = 'rejected') {
     super(`${action} 失败：${data?.message || data?.wording || data?.retcode || '未知错误'}`)
     this.action = action
     this.data = data
+    this.outcome = outcome
   }
 }
 
@@ -35,7 +44,24 @@ export function createOneBotClient({ endpoint, onEvent, onState, log, connectTim
     try { onState?.(s, detail) } catch (error) {}
   }
 
-  async function call(action, params = {}, { timeoutMs = 30000 } = {}) {
+  function unwrap(action, packet, transport, responseEnvelope) {
+    if (!packet || typeof packet !== 'object' || Array.isArray(packet)) throw new OneBotError(action, { message: '网关响应格式错误' }, 'unknown')
+    const { status, retcode } = packet
+    // Async acceptance is not rejection. Conflicting or malformed fields cannot
+    // establish that a write was rejected either; callers must not replay it.
+    if (status === 'async' || retcode === 1
+      || (retcode !== undefined && !Number.isInteger(retcode))
+      || (status !== undefined && status !== 'ok' && status !== 'failed')
+      || (status === 'ok' && retcode !== undefined && retcode !== 0)
+      || (status === 'failed' && retcode === 0)) {
+      throw new OneBotError(action, { message: '网关响应状态不确定' }, 'unknown')
+    }
+    if (status === 'failed' || (retcode !== undefined && retcode !== 0)) throw new OneBotError(action, packet)
+    if (packet.status !== 'ok' && packet.retcode !== 0) throw new OneBotError(action, { message: '网关响应缺少成功状态' }, 'unknown')
+    return responseEnvelope ? { onebotEnvelope: true, transport, status: packet.status ?? null, retcode: packet.retcode ?? null, data: packet.data } : packet.data
+  }
+
+  async function call(action, params = {}, { timeoutMs = 30000, responseEnvelope = false } = {}) {
     const ep = endpoint()
     if (ep.httpUrl) {
       const ctrl = new AbortController()
@@ -46,30 +72,32 @@ export function createOneBotClient({ endpoint, onEvent, onState, log, connectTim
         const r = await fetch(`${ep.httpUrl.replace(/\/+$/, '')}/${action}`, {
           method: 'POST', headers, body: JSON.stringify(params), signal: ctrl.signal,
         })
-        const j = await r.json().catch(() => ({ status: 'failed', retcode: r.status, message: `HTTP ${r.status}` }))
-        if (j.status === 'ok' || j.retcode === 0) return j.data
-        throw new OneBotError(action, j)
+        const j = await r.json().catch(() => { throw new OneBotError(action, { message: '网关响应无法解析' }, 'unknown') })
+        if (r.ok === false) throw new OneBotError(action, { message: `HTTP ${r.status}` }, 'unknown')
+        return unwrap(action, j, 'http', responseEnvelope)
       } catch (error) {
         if (error instanceof OneBotError) throw error
-        if (ws && ws.readyState === 1) return callWs(action, params, timeoutMs)
-        throw new OneBotError(action, { message: error.name === 'AbortError' ? '超时' : error.message })
+        if (ws && ws.readyState === 1 && RETRYABLE_READS.has(action)) return callWs(action, params, timeoutMs, responseEnvelope)
+        const detail = error.name === 'AbortError' ? '超时' : error.message
+        throw new OneBotError(action, { message: RETRYABLE_READS.has(action) ? detail : `请求结果不确定，未自动重试：${detail}` }, 'unknown')
       } finally {
         clearTimeout(t)
       }
     }
-    return callWs(action, params, timeoutMs)
+    return callWs(action, params, timeoutMs, responseEnvelope)
   }
 
-  function callWs(action, params, timeoutMs) {
-    if (!ws || ws.readyState !== 1) return Promise.reject(new OneBotError(action, { message: '没连上 QQ 网关' }))
+  function callWs(action, params, timeoutMs, responseEnvelope) {
+    if (!ws || ws.readyState !== 1) return Promise.reject(new OneBotError(action, { message: '没连上 QQ 网关' }, 'not_sent'))
     const echo = `ab-${Date.now()}-${++echoSeq}`
     return new Promise((resolve, reject) => {
       const t = setTimeout(() => {
         pending.delete(echo)
-        reject(new OneBotError(action, { message: '超时' }))
+        reject(new OneBotError(action, { message: '超时' }, 'unknown'))
       }, timeoutMs)
-      pending.set(echo, { resolve, reject, t, action })
-      ws.send(JSON.stringify({ action, params, echo }))
+      pending.set(echo, { resolve, reject, t, action, responseEnvelope })
+      try { ws.send(JSON.stringify({ action, params, echo })) }
+      catch { clearTimeout(t); pending.delete(echo); reject(new OneBotError(action, { message: '发送时连接异常' }, 'unknown')) }
     })
   }
 
@@ -99,7 +127,7 @@ export function createOneBotClient({ endpoint, onEvent, onState, log, connectTim
       ws = null
       for (const [k, p] of pending) {
         clearTimeout(p.t)
-        p.reject(new OneBotError(p.action, { message: '连接断开' }))
+        p.reject(new OneBotError(p.action, { message: '连接断开' }, 'unknown'))
         pending.delete(k)
       }
       try { sock.close() } catch (error) {}
@@ -121,8 +149,8 @@ export function createOneBotClient({ endpoint, onEvent, onState, log, connectTim
         const p = pending.get(data.echo)
         pending.delete(data.echo)
         clearTimeout(p.t)
-        if (data.status === 'ok' || data.retcode === 0) p.resolve(data.data)
-        else p.reject(new OneBotError(p.action, data))
+        try { p.resolve(unwrap(p.action, data, 'ws', p.responseEnvelope)) }
+        catch (error) { p.reject(error) }
         return
       }
       if (data && data.post_type) {
@@ -155,7 +183,7 @@ export function createOneBotClient({ endpoint, onEvent, onState, log, connectTim
       setState('stopped')
       const previous = ws
       ws = null
-      for (const [k, p] of pending) { clearTimeout(p.t); p.reject(new OneBotError(p.action, { message: '连接已停止' })); pending.delete(k) }
+      for (const [k, p] of pending) { clearTimeout(p.t); p.reject(new OneBotError(p.action, { message: '连接已停止' }, 'unknown')); pending.delete(k) }
       try { previous?.close() } catch (error) {}
     },
     restart() {

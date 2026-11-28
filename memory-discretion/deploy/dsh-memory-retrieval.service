@@ -1,0 +1,24 @@
+[Unit]
+Description=DSH local Chinese memory embeddings
+After=network-online.target
+
+[Service]
+Type=simple
+User=dsh-memory
+Group=dsh-memory
+Environment=MEMORY_MODEL_CACHE=/var/cache/dsh-memory-retrieval
+Environment=HF_HUB_DISABLE_TELEMETRY=1
+Environment=HF_HOME=/var/cache/dsh-memory-retrieval/huggingface
+ExecStart=/opt/dsh-memory-retrieval/bin/python /opt/dsh-memory-retrieval/embedding-server.py
+Restart=on-failure
+RestartSec=10
+CacheDirectory=dsh-memory-retrieval
+MemoryMax=450M
+CPUQuota=60%
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

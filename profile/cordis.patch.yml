@@ -26,6 +26,7 @@
         models:
           - id: deepseek-v4.1-flash
             name: DeepSeek V4.1 Flash（国际·免费）
+            input: [text, image]
             contextWindow: 1048576
             # Aurabot 固定按 low/high 传 reasoning effort；写 false 会
             # 触发 UNSUPPORTED_REASONING_EFFORT，必须显式声明档位

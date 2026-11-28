@@ -1,0 +1,72 @@
+import tempfile,subprocess,time,json,shutil,urllib.request,os
+from pathlib import Path
+from playwright.sync_api import sync_playwright,expect
+root=Path(__file__).resolve().parents[1]
+temp=tempfile.mkdtemp(prefix='cohabit-life-browser-')
+proc=subprocess.Popen(['node','test/browser-fixture.mjs'],cwd=root,env={**os.environ,'QA_DATA':temp,'QA_LIFE':'1'},stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+errors=[]
+try:
+ for _ in range(50):
+  try: urllib.request.urlopen('http://127.0.0.1:6382/api/health',timeout=1);break
+  except Exception: time.sleep(.1)
+ with sync_playwright() as p:
+  browser=p.chromium.launch(headless=True)
+  page=browser.new_page(viewport={'width':1440,'height':1000})
+  page.on('pageerror',lambda err:errors.append(str(err)))
+  page.on('console',lambda msg:errors.append(msg.text) if msg.type=='error' else None)
+  page.goto('http://127.0.0.1:6382/#character/dafeiyu/life')
+  page.get_by_label('管理密码',exact=True).fill('browser-test-only-12345')
+  page.get_by_role('button',name='进入工作台').click()
+  expect(page.get_by_role('heading',name='角色生活',exact=True)).to_be_visible()
+  page.get_by_label('喜欢的东西',exact=True).fill('清茶和旧书')
+  page.get_by_label('这次确认的依据',exact=True).fill('测试管理者确认的人格增补')
+  page.get_by_role('button',name='保存并确认稳定设定',exact=True).click()
+  expect(page.locator('.tag').filter(has_text='版本 2')).to_be_visible()
+  expect(page.get_by_label('喜欢的东西',exact=True)).to_have_value('清茶和旧书')
+  page.get_by_label('正在做什么',exact=True).fill('修一本翻到一半的旧书')
+  page.get_by_label('新增一件进行中的小事（可留空）',exact=True).fill('补好最后两页')
+  page.get_by_role('button',name='保存当前近况',exact=True).click()
+  expect(page.locator('.life-thread')).to_contain_text('补好最后两页')
+  expect(page.get_by_label('正在做什么',exact=True)).to_have_value('修一本翻到一半的旧书')
+  page.get_by_role('button',name='标为完成',exact=True).click()
+  expect(page.locator('.life-thread')).to_contain_text('已完成')
+  page.get_by_role('button',name='审阅并确认',exact=True).click()
+  page.get_by_label('确认后追加的内容',exact=True).fill('雨天翻旧书，保持自己的措辞')
+  page.get_by_role('button',name='确认并加入稳定设定',exact=True).click()
+  expect(page.get_by_label('喜欢的东西',exact=True)).to_have_value('清茶和旧书\n雨天翻旧书，保持自己的措辞')
+  # Restore only the profile revision preceding candidate approval.
+  history=page.locator('.life-history').first
+  history.locator('summary').click()
+  history.get_by_role('button',name='恢复修改前版本',exact=True).click()
+  page.get_by_role('button',name='确认恢复此版本',exact=True).click()
+  expect(page.get_by_label('喜欢的东西',exact=True)).to_have_value('清茶和旧书')
+  page.reload()
+  expect(page.get_by_label('喜欢的东西',exact=True)).to_have_value('清茶和旧书')
+  expect(page.locator('.life-thread')).to_contain_text('补好最后两页')
+  page.get_by_label('选择聊天',exact=True).select_option('private:99999')
+  expect(page.get_by_label('正在做什么',exact=True)).to_have_value('')
+  expect(page.locator('.life-thread')).to_have_count(0)
+  page.get_by_label('正在做什么',exact=True).fill('窗边发呆')
+  page.get_by_role('button',name='保存当前近况',exact=True).click()
+  expect(page.locator('#life-current')).to_contain_text('状态版本 1')
+  expect(page.get_by_label('选择聊天',exact=True)).to_have_value('private:99999')
+  expect(page.get_by_label('正在做什么',exact=True)).to_have_value('窗边发呆')
+  page.get_by_label('选择聊天',exact=True).select_option('group:1000000002')
+  expect(page.locator('.life-thread')).to_have_count(1)
+  screenshots=root/'test-results';screenshots.mkdir(exist_ok=True)
+  page.screenshot(path=str(screenshots/'life-desktop.png'),full_page=True,animations='disabled')
+  page.set_viewport_size({'width':390,'height':844})
+  assert page.evaluate('document.documentElement.scrollWidth <= innerWidth+1')
+  page.screenshot(path=str(screenshots/'life-mobile.png'),full_page=True,animations='disabled')
+  page.evaluate('scrollTo(0,0)')
+  page.screenshot(path=str(screenshots/'life-mobile-top.png'),animations='disabled')
+  page.get_by_role('link',name='角色世界',exact=True).click()
+  expect(page.get_by_text('生活状态与未完事项已统一到「角色生活」页面；角色卡和世界书仍在此编辑。',exact=True)).to_be_visible()
+  assert not errors,errors
+  browser.close()
+ print(json.dumps({'passed':True,'checks':['confirmed profile','ongoing task persistence','candidate approval','history restore','chat isolation','legacy world handoff','mobile layout'],'consoleErrors':errors}))
+finally:
+ proc.terminate()
+ try:proc.wait(timeout=5)
+ except subprocess.TimeoutExpired:proc.kill()
+ shutil.rmtree(temp,ignore_errors=True)

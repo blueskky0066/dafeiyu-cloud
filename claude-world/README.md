@@ -22,3 +22,10 @@
 完整 Tavern 项目当前要求 Node>=24；线上仍是Node22。上游host bundle与agent预设分开，agent需要会话binding才进入Tavern管线。首版没有安装原生Tavern、Node升级、剧情分支/WAL、BM25记忆、PNG导入或完整ST提示词预设。未来原生接入应先在独立DSH_HOME测试，保留现有QQ身份、文件工具和回滚路径；不要叠加两套人格注入。
 
 停用：维护时向 Claude 本地 Aurabot 的 /aurabot/api/save 提交 {"modules":{"claude-world":{"enabled":false}}}；共栖目前的模块列表只展示状态，没有通用模块开关。旧人格与轻办公模块继续使用。修改 character.json 会触发 Aurabot 热重载；上线前先运行测试并保存旧卡，避免修改共同使用的 Aurabot 源码。
+
+## 0.2.0：统一角色生活
+
+角色卡与世界书不变。加载 role-life 时，从旧库导出原状态供迁移，qq_world_state 委托新生活库；渲染不再重复注入旧生活状态。管理台旧状态编辑器提示转到角色生活，原始数据保留作为回退。单独运行旧世界模块时保留原来的四小时日常节奏行为；有 role-life 时按字段标记过时并持续保留未完事项。部署只更新 index.mjs 与 world.mjs，不覆盖 character.json。
+# 2026-11-08：整块上下文预算
+
+`world.mjs` 现在依赖同目录 `context-budget.mjs`，发布时两文件一起更新。规则、角色核心资料、当前状态和常驻条目完整保留，关键词条目与表达示例按预算整条选择；不再对最终字符串直接截取。必需内容超过预算时返回 `budget.requiredOverflow`，不伪称符合硬上限。预算单位为字符，不处理 DSH 历史摘要。详见 [运行质量说明](../runtime-quality/README.md)。本批尚未部署。

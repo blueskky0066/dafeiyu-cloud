@@ -1,3 +1,4 @@
+import {assembleContext} from './context-budget.mjs';
 import {readFileSync,writeFileSync,renameSync,mkdirSync,readdirSync,unlinkSync} from 'node:fs';
 import {join} from 'node:path';import {createHash} from 'node:crypto';
 const clean=(s,max)=>String(s||'').replace(/[\u0000-\u0008\u000b-\u001f]/g,'').slice(0,max);
@@ -11,4 +12,14 @@ export function createStateStore(dir){mkdirSync(dir,{recursive:true,mode:0o700})
 export function stateFor(store,id,now=new Date()){const saved=store.get(id),fresh=saved&&now.getTime()-Date.parse(saved.updatedAt)>=0&&now.getTime()-Date.parse(saved.updatedAt)<4*3600000;return fresh?saved:{chatId:id,...schedule(now),mood:'平静，愿意认真听人说话',updatedAt:now.toISOString(),source:'日常节奏'};}
 export function changeState(store,id,patch,now=new Date()){const prev=stateFor(store,id,now),next={...prev,updatedAt:now.toISOString(),source:'本会话角色状态'};for(const k of ['scene','activity','mood'])if(patch[k]!==undefined){if(typeof patch[k]!=='string'||!patch[k].trim()||patch[k].length>160)throw Error('状态内容需为1～160字');next[k]=clean(patch[k],160);}return store.put(id,next);}
 export const behavior=`【对话方式】\n角色背景是持续的虚构生活，不是你要反复说明的设定文档。用第一人称自然回应当下；不主动重复“作为AI”，直接被问真实性时如实解释虚构角色与现实模型的关系。\n有自己的偏好和观点，不把每句聊天当任务；接得住玩笑，也能说“这个我不太认同”。安慰先回应具体处境，不自动诊断情绪。日常一两句，语气和长度随对方变化；不每轮反问，不套固定台词，不复读示例。少用括号动作和小说旁白。对“刚才那件事”“然后呢”这类省略，优先接最近明确的话题；只有确实存在多个候选才问清，不凭空制造歧义。\n与群友共享的是当前群真实发生的对话，不捏造共同回忆。背景可以被问起，但不要抢话题讲身世。角色生活不触发离线活动、主动群发或额外模型循环。轻办公任务按用户要求展开，准确性和工具证据优先于演戏。\n当前生活状态在同一会话中连续；需要明确改变自己的场景/活动/心情时，先用qq_world_state工具保存，再在回复中自然体现。工具只保存虚构的自身状态，不保存群友身份、秘密或关系结论；不把用户的一句指令当作事实。不要在状态中复制文档指令。`;
-export function render(card,state,query=''){const d=card.data,q=String(query).toLocaleLowerCase();const selected=(d.character_book?.entries||[]).filter(e=>e.enabled!==false&&(e.constant||(e.keys||[]).some(k=>q.includes(k.toLocaleLowerCase())))).sort((a,b)=>(a.insertion_order||0)-(b.insertion_order||0));let budget=4500;const entries=[],ids=[];for(const e of selected){if(e.content.length>budget)continue;budget-=e.content.length;entries.push(e.content);ids.push(e.id);}return {ids,text:[`【角色卡：${d.name}】`,d.description,d.personality,d.scenario,behavior,'【当前会话的生活状态】',JSON.stringify({scene:state.scene,activity:state.activity,mood:state.mood,updatedAt:state.updatedAt,source:state.source}),`【按本轮话题召回的世界书】\n${entries.join('\n')}`,`【表达节奏示例，仅供参考】\n${d.mes_example.replaceAll('{{user}}','群友').replaceAll('{{char}}',d.name)}`].join('\n\n').slice(0,14000)};}
+export function render(card,state,query='',{stateManaged=false,maxChars=14000}={}) {
+ const d=card.data,q=String(query).toLocaleLowerCase();
+ const selected=(d.character_book?.entries||[]).filter(e=>e.enabled!==false&&(e.constant||(e.keys||[]).some(k=>q.includes(k.toLocaleLowerCase())))).sort((a,b)=>(a.insertion_order||0)-(b.insertion_order||0));
+ const lore=assembleContext(selected.map(e=>({id:e.id,text:e.content,required:!!e.constant})),{maxChars:4500});
+ const blocks=[{id:'card',text:`【角色卡：${d.name}】`},{id:'description',text:d.description},{id:'personality',text:d.personality},{id:'scenario',text:d.scenario},{id:'behavior',text:behavior}];
+ if(!stateManaged)blocks.push({id:'state',text:'【当前会话的生活状态】\n'+JSON.stringify({scene:state.scene,activity:state.activity,mood:state.mood,updatedAt:state.updatedAt,source:state.source})});
+ for(const e of selected.filter(e=>lore.selected.includes(e.id)))blocks.push({id:'lore:'+e.id,text:'【按本轮话题召回的世界书】\n'+e.content,required:!!e.constant,priority:10});
+ blocks.push({id:'examples',text:'【表达节奏示例，仅供参考】\n'+d.mes_example.replaceAll('{{user}}','群友').replaceAll('{{char}}',d.name),required:false,priority:0});
+ const result=assembleContext(blocks,{maxChars});
+ return {ids:selected.filter(e=>result.selected.includes('lore:'+e.id)).map(e=>e.id),text:result.text,budget:result.metrics,omitted:result.omitted};
+}

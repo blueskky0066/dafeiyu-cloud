@@ -1,0 +1,11 @@
+--- a/lib/automation.js
++++ b/lib/automation.js
+@@ -344,6 +344,8 @@
+       await this.replies(a,account,current,request);
+       this.log("done", "本轮回复检查完成"); return;
+     }
++    // Refresh the current feed head each round; retain seen IDs for deduplication.
++    a.offset = 0;
+     let count = 0;
+     for (let page=0; page<5 && count<c.postsPerRound && current(); page++) {
+       const feed = await request("/bbs/app/feeds",{offset:String(a.offset),pull:"0",dw:"800"});

@@ -31,14 +31,14 @@
     "webuiPassword": "",
     "passwordAuto": false,
     "autoAttach": false,
-    "httpUrl": "http://127.0.0.1:3000",
+    "httpUrl": "",
     "wsUrl": "ws://127.0.0.1:3001",
     "httpToken": "",
     "wsToken": ""
   },
   "model": {
-    "provider": "",
-    "model": "",
+    "provider": "workbuddy-cn",
+    "model": "deepseek-v4.1-flash",
     "reasoningEffort": "low"
   },
   "merge": {
@@ -240,7 +240,12 @@
   "tabs": {},
   "modules": {},
   "safeMode": false,
-  "ext": {},
+  "ext": {
+    "speakup": {
+      "autonomous": true,
+      "respectQuietHours": false
+    }
+  },
   "bridge": {
     "dshTools": false,
     "http": false,

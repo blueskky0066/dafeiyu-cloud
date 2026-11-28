@@ -10,6 +10,6 @@
 
 官方CLI日志与会话存储仍由该专用账号管理，不宣称无持久化。生产systemd服务限制写入自身HOME，700MB内存加700MB swap上限。交互登录时已关闭可选的Interactions改进数据收集；CLI权限以安装后的settings.json为准。
 
-验证：node --test gateway.test.mjs。已验证普通文本、结构化qq_chat_history工具选择；最终QQ收发须在手机号扫码后验证。QQ账号1159873127，独立DSH_HOME /srv/gemini-qqbot、runtime63484、NapCat容器napcat-gemini、WebUI6097、WS3021。
+验证：node --test gateway.test.mjs。已验证普通文本、结构化qq_chat_history工具选择；最终QQ收发须在手机号扫码后验证。QQ 账号通过角色配置指定，独立DSH_HOME /srv/gemini-qqbot、runtime63484、NapCat容器napcat-gemini、WebUI6097、WS3021。
 
 安装与身份认证文档：https://antigravity.google/docs/install/ 。不能从登录文档推断账号是否仍可调用，必须实测官方客户端。重新登录时使用服务器专用账号启动agy，完成Google官方OAuth流程，不把密码写入配置。

@@ -1,6 +1,34 @@
 # 共栖 · AI 角色管理台
 
-为大肥鱼、Gemini、Grok、ChatGPT 等独立 AI 角色提供一个私人管理空间。版本 0.4.1，2026-10-29。
+为大肥鱼、Gemini、Grok、ChatGPT 等独立 AI 角色提供一个私人管理空间。源码版本见 `package.json`。部署、数据恢复和验证步骤见下文。
+
+## 0.8.0：相处反馈与聊天约定
+
+新增「相处与约定」页和 conversation-followup 用户模块。常见明确纠正直接记录来源，错字澄清短期生效，安全表达偏好按同一人尊重且不公开私聊原话。后台可审阅或停用；原有稳定人格和长期记忆保留。
+
+约定区分提议、已约定、交付线索待确认、当事人确认及取消；显示来源和事件，可填写人工核对依据后调整。自报“发了”、否定句中的“收到”、早于交付的旧消息、其他人或含糊多事项确认不能充当完成凭据。按中国日历保留相对日期，不自动定时执行或发QQ；再次聊天时自然跟进。
+
+验证：node --test conversation-followup/store.test.mjs；python3 test/browser_followup_qa.py。
+
+## 0.7.0：共同记忆的转述分寸与私聊诊断
+
+保留跨场景共同记忆；普通趣事由角色结合关系与场合判断，私人敏感事项、要求先问和明确保密有单独边界。记忆页新增文本纠正、现实信息/角色互动/推测/约定分类，以及转述设置。人工纠正有语义版本校验，后续自动整理不会改回。需要同步更新 memory-discretion 中的内置模块补丁。
+
+私聊诊断被动记录连续消息与 steer 补充，展示有限的记忆准备摘要和边界，不额外调用分析模型，不伪造重分析对比。群聊理解设置页可独立切换私聊记录。版本0.4.0的理解模块仍保留现有角色个别口吻调整。
+
+验证：npm test；python3 test/browser_private_qa.py。共同身份不意味着对所有人直接复述全部记忆；模型对普通趣事的社交判断仍需自然聊天验收。
+
+## 0.6.0：角色生活
+
+新增「角色生活」：管理者确认的稳定性格、按会话保存的虚构近况、未完事项、偏好候选审阅、逐项来源与最近30次变更恢复。保留原在线人格；新增稳定项初始为空，未确认候选不生效。近况超过24小时只标为过时，不随意重置或编造进度。需要 role-life 0.1.0；Claude 同时更新 claude-world 0.2.0，保留线上角色卡和旧数据。
+
+验证：python3 test/browser_life_qa.py（使用隔离目录和真实模块逻辑）。新模块提供独立QQ工具，但不会自主运行额外任务或进行关系记忆推断。
+
+## 0.5.0：诊断纠正闭环
+
+聊天诊断新增「她为什么这么回？」资料快照、纠正并用于后续对话、当前注释重分析对比。支持像客服、重复回复、串人设与误解表情质量标记。纠正只写当前聊天的理解库，重分析会调用模型但不发 QQ，不改变原轮次；旧记录没有快照时不可重分析。快照覆盖分析器的有限输入和解释，不是全部人格、记忆或模型内部思考。
+
+测试：npm test；python3 test/browser_diagnostics_qa.py。需同时更新 social-learning 0.2.0 与 dafeiyu-social-understanding 0.3.0。
 
 ## 0.4.1 增量
 
@@ -23,9 +51,9 @@
 - 每15秒检查 QQ 与 DSH，只在已登录、账号匹配且聊天开关开启时尝试重连；失败后至少30秒再试，不会自动重启容器或退出账号。
 - 聊天诊断页：接话判断、理解结果、回退、沉默、生成的回复与人工标注。总览可见时每15秒更新状态。
 
-## 当前边界
+## 角色绑定
 
-目前只绑定大肥鱼的现有 DSH 运行系统。其他角色初始没有密钥、模型或 QQ 登录态；登记QQ号不会自动登录或建立消息渠道。每个新角色都需要自己的渠道适配器/网关实例，这部分尚未自动部署。
+角色显示名、内部 ID、运行目录和网关是独立字段，读取当前 runtime-bindings 确认。初装通过服务环境变量 `DSH_BOT_QQ` 指定主角色账号。已有绑定在重启时保持原值。额外实例的 provision 脚本需要显式提供 `CLAUDE_BOT_QQ` 或 `GEMINI_BOT_QQ`，先核对该脚本的角色、模型和资源是否符合目标。账号变更需要受控迁移。
 
 后台试聊会调用所配置的模型；不会发QQ消息、执行工具或自动写入长期记忆。大肥鱼的后台试聊读取她的当前人格和相关长期记忆，但不复现 DSH 工具链。模型选择页中大肥鱼的模型设置只用于后台试聊；对外回复模型继续由 DSH 管理。
 
@@ -61,58 +89,26 @@ npm start
 
 DSH 接口地址是部署配置，浏览器不能任意代理 DSH 接口。新角色由各自模型配置连接外部服务；连接地址需 HTTPS，回环地址支持 HTTP。本机网关可不配置密钥。模型 ID 由用户填写，不把可用模型名称写死为所谓“最新”。
 
-## 本次服务器部署
+## 部署、备份和回滚
 
-- 服务器：45.205.21.40。
-- 服务：`cohabit-console.service`，开机启动，独立系统用户 `cohabit-console`。
-- 源码：`/opt/cohabit-console/current`，指向 releases 中的具体版本。
-- 数据：`/var/lib/cohabit-console`，其中包含 SQLite、WAL 和凭据加密密钥。
-- 监听：服务器 `127.0.0.1:6380`。
-- systemd 通过只读绑定挂载提供聊天日志目录，没有修改 `/srv/dsh` 的目录权限。
-- DSH、本机模型网关与 QQ 网关继续使用原来的服务。
-- systemd LoadCredential 将 NapCat 的 webui.json 提供给管理台服务；认证令牌只留在服务端，不返回浏览器。二维码票据不写SQLite、审计或版本历史。
-- 本次对 Aurabot OneBot 客户端增加握手超时和旧连接事件隔离；原文件备份位于部署备份目录。
+在 Linux 上将完整候选放入 `/opt/cohabit-console/releases/<version>/`，由 root 执行候选里的 `deploy/install.sh <绝对候选目录>`。发布器将源码链接、主 unit、三个受管 drop-in、原服务状态和上一版指针保存在 root 私有回执目录。只有健康端点返回成功才更新上一版指针。在已有服务上仅换源码时使用 `deploy/install.sh --code-only <绝对候选目录>`，保留现场 unit 和绑定。发布入口使用 Python 3.10+。
 
-本机已安装登录后运行、自动重连的私有访问隧道（launchd 标签 `com.kira.cohabit-tunnel`），不会随开发任务结束而关闭。其中包含服务器127.0.0.1:8317到Mac127.0.0.1:8317的私有反向转发，供Claude模型使用；因此Claude仍依赖Mac和本机代理在线。配置位于 `~/Library/LaunchAgents/com.kira.cohabit-tunnel.plist`，日志在 `~/Library/Logs/Cohabit/`。
+重复安装同一版本保留上一版指针。回退使用本次工具的 `deploy/install.sh --rollback <switch-回执名>`；部署文件出现后续修改时先人工核对。失败过程中也会打印备份回执。管理端默认只监听回环，远程访问可用 `ssh -L 6380:127.0.0.1:6380 user@server`。
 
-需要重新安装自动隧道时执行 `python3 scripts/install-access-agent.py`。停用：`launchctl bootout gui/$(id -u)/com.kira.cohabit-tunnel`。
-
-未使用自动隧道的 Mac 可以手动建立访问隧道：
-
-```bash
-bash scripts/access.sh
-```
-
-保持这个终端运行，在浏览器访问 http://127.0.0.1:6380 。若本机6380已被占用，先确认既有隧道是否可用，不要关闭无关进程。
-
-首次初始化口令可在服务器用管理员权限读取 `/var/lib/cohabit-console/setup-token`。初次交付时，已通过本机预览传入一次性初始化口令；需要用户自行设置管理密码。未设置默认生产密码。
-
-服务端状态：`systemctl status cohabit-console`。日志：`journalctl -u cohabit-console`。
-
-## 更新、备份和回滚
-
-部署新版本放入 `/opt/cohabit-console/releases/<version>/`，然后以 root 执行该版本的 `deploy/install.sh <absolute-release-path>`。脚本将上一个源码路径记录到数据目录的 previous-release，保留数据库。
-
-备份时应先停止 cohabit-console，再备份整个 `/var/lib/cohabit-console`（包括 encryption.key），完成后恢复服务。仅备份 SQLite 主文件可能遗漏 WAL 数据；丢失加密密钥会导致已存凭据不可读。备份包含私人数据，应存放于受控目录。
-
-回滚源码：恢复 current 软链到上一个 release，再重启 cohabit-console。不要恢复整份 DSH 配置来回滚此后台。关闭后台只需 `systemctl disable --now cohabit-console`，大肥鱼仍由现有 DSH 服务运行。
+运行 `deploy/backup-data.py <新的受控目录>` 可使用 SQLite 备份 API 联同原 encryption.key 创建一致备份。恢复时先停共栖并保全当前数据，再恢复配对的数据库和原密钥、服务用户与权限，避免残留旧 WAL。已有库缺密钥、密钥不匹配或格式错误会中止启动。恢复验收包括角色身份、解密成功及模型连接，避免在日志中输出凭据。真实账号数据由部署方保管。
 
 ## 验证
 
 - `npm test`：登录与请求校验、凭据隔离、记忆隔离、跨角色删除保护、配置冲突与恢复、QQ账号唯一性、试聊隔离、群设置更新和API协议映射。
 - `python3 test/browser_qa.py`：独立临时数据库，验证登录、创建角色、保存配置、人格差异预览、记忆添加与隔离、对话模式、筛选、设置、手机布局和退出。截图位于 test-results/，其中为隔离的测试环境，并非生产角色数据。
 - `python3 test/browser_dsh_qa.py`：隔离环境验证 DSH 配置恢复、QQ二维码页面、诊断筛选与标注；不会让真实QQ退出或发送测试消息。
-- `node scripts/integration-readonly.mjs`：只读检查实际 DSH 状态、人格、记忆、聊天和理解模块。服务器检查已读取到16条记忆、96条聊天记录、理解模块active；QQ当时处于connecting，因此页面显示“需检查”。
-- 第三方模型协议经过模拟接口测试；Gemini、Grok、OpenAI 尚无此项目凭据，尚未做真实账号联调。
+- 需要核对真实实例时，从控制台目录执行 `DSH_BOT_QQ=123456789 node scripts/integration-readonly.mjs`（将占位符替换为数字）。脚本读回运行状态，报告账号是否匹配、数据条数与模块状态。
+- 第三方模型协议使用模拟接口回归。真实凭据及渠道可用性按实例记录。
 
 接口依据：[OpenAI Responses](https://developers.openai.com/api/reference/responses/overview)、[Gemini generateContent](https://ai.google.dev/api/generate-content)、[xAI Responses](https://docs.x.ai/developers/rest-api-reference/inference/responses)。
 
-## Claude 接入状态
+### 迟到保存响应与编辑草稿（2026-11-05）
 
-已创建 id=claude 的独立角色，初始人格、后台会话和记忆与其他角色分别保存；模型为用户提供并实测可用的 claude-sonnet-5-5，服务端通过私有转发访问本机CLI网关，API密钥使用现有加密存储。QQ号码尚待用户提供，暂未绑定Claude的QQ渠道，不表示QQ机器人已上线。
+角色操作和各编辑器的请求绑定发起页面及弹窗内容。关闭旧窗口、打开另一草稿或切换角色/页面后，旧请求的成功或失败不再关闭新窗口、显示旧提示或触发页面重载；当前窗口的真实错误仍显示，正常保存仍刷新。服务器已经接受的旧角色修改不会因此撤销，界面隔离不代表取消已提交的业务操作。退出登录按全局会话操作处理；修改密码后的CSRF更新保留，仅丢弃旧页面的提示。
 
-## Claude 独立运行环境
-
-Claude QQ 2083346400 使用独立 claude-qqbot 服务、NapCat 容器、人格、会话和记忆目录。受信任的 runtime-bindings 将管理操作路由到各角色的本地运行系统；注册后的 QQ 账号不可通过一般配置更换。默认仅接收管理员私聊和允许群中的 @ / 名字唤醒，关闭主动插话。模型通过 Mac 的私有 SSH 反向隧道接入 Sonnet，Mac 和本地代理需要持续运行。
-
-角色世界编辑页：已启用 claude-world 的角色可编辑 ST V2 角色卡、关键词世界书及现有会话状态。每次保存检查旧内容并记录实际运行配置备份；历史回滚遇到后续修改会阻止覆盖。模块服务负责对当前角色白名单和状态字段再次校验。
+`test/browser_save_race_qa.py` 用本地临时SQLite、实际记忆API与响应延迟验证跨角色/同页替换弹窗、迟到成功/失败及当前保存/错误正向对照；不连接DSH宿主、QQ或真实模型。

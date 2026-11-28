@@ -18,6 +18,8 @@ import { toMono16k } from '../voice/wav.js'
 import { mimeOf } from './inbound.js'
 import { redact } from '../core/redact.js'
 import { defaultModel } from '../core/llm.js'
+import { createDeliveryStore, trackedSend } from '../features/delivery-store.mjs'
+import { measureContext } from '../features/context-budget.mjs'
 
 // QQ 会话的工作区目录，第一次收到消息时自动创建。老安装沿用 C:\Aurabot\qq-chats；新安装放在用户目录下（不用往 C 盘根目录写）
 const LEGACY_WORKSPACE = 'C:\\Aurabot\\qq-chats'
@@ -46,6 +48,21 @@ const sessionKey = (id) => {
 // 模拟测试：这里面发出去的消息只记下来，不真发
 const captureStore = new AsyncLocalStorage()
 export function createHub({ dsh, getConfig, log, onebot, stickers, tts, buildTools, contextProviders, onActivity, memoryScore, onCommand, isMuted, moodEffects, localApi, hooks }) {
+  const deliveryScope = new AsyncLocalStorage()
+  const inputVersions = new Map()
+  const deliveryListeners = new Set()
+  const currentDelivery = () => {
+    const scope = deliveryScope.getStore()
+    return !scope || (scope.inputVersion === (inputVersions.get(scope.chatId) || '')
+      && scope.botQQ === String(getConfig().botQQ || '')
+      && (!scope.guard || scope.guard()))
+  }
+  const receipts = createDeliveryStore({ directory: () => dataDir('quality/receipts') })
+  const contextMetrics = new Map()
+  const rememberMetrics = (sid, metrics) => {
+    contextMetrics.set(sid, { ...contextMetrics.get(sid), ...metrics, at: Date.now() })
+    while (contextMetrics.size > 100) contextMetrics.delete(contextMetrics.keys().next().value)
+  }
   // 心情对行为的影响（表情 / 语音概率、回复快慢、插话积极程度），没接就是 1
   const mood = () => (typeof moodEffects === 'function' ? moodEffects() : null) || { sticker: 1, voice: 1, delay: 1, chatty: 1 }
   const mapFile = () => dataDir('sessions.json')
@@ -277,7 +294,10 @@ export function createHub({ dsh, getConfig, log, onebot, stickers, tts, buildToo
               if (t) parts.push(t)
             } catch (error) {}
           }
-          return parts.join('\n\n')
+          const text = parts.join('\n\n')
+          const { inputTextChars, imageCount, ...metrics } = measureContext({ text, tools })
+          rememberMetrics(sid, metrics)
+          return text
         },
       }))
     } catch (error) {
@@ -292,25 +312,27 @@ export function createHub({ dsh, getConfig, log, onebot, stickers, tts, buildToo
     return kind === 'group' ? { kind: 'group', id } : kind === 'private' ? { kind: 'private', id } : null
   }
 
-  async function sendSegments(chatId, message, note, { force = false } = {}) {
-    const cfg = getConfig()
+  async function sendSegments(chatId, message, note, { force = false, onResult } = {}) {
     const tgt = targetOf(chatId)
     if (!tgt) return null
+    if (!currentDelivery()) { onResult?.({ state: 'not_sent', category: 'superseded' }); return null }
     // 扩展模块最后改一次（加签名、过滤敏感词、转发到别处……）；返回 null 就不发
     if (hooks?.send) {
       try {
         const next = await hooks.send(message, { chatId, note, force })
-        if (next === null) { log.info(`扩展模块拦下了 → ${chatId}：${note}`); return null }
+        if (next === null) { onResult?.({ state: 'not_sent', category: 'filtered' }); log.info(`扩展模块拦下了 → ${chatId}：${note}`); return null }
         if (Array.isArray(next)) message = next
       } catch (error) {
         log.warn('扩展模块改写发送内容出错：', error.message)
       }
     }
+    if (!currentDelivery()) { onResult?.({ state: 'not_sent', category: 'superseded' }); return null }
     const cap = captureStore.getStore()
     if (cap) {
       cap.push({ chatId, note, message })
       return { message_id: 'sim-' + cap.length }
     }
+    const cfg = getConfig() // Recheck after an asynchronous send hook.
     if (force) {}
     else if (!cfg.enabled) {
       log.info(`总开关关着，没发 → ${chatId}：${note}`)
@@ -322,19 +344,29 @@ export function createHub({ dsh, getConfig, log, onebot, stickers, tts, buildToo
     }
     const action = tgt.kind === 'group' ? 'send_group_msg' : 'send_private_msg'
     const params = tgt.kind === 'group' ? { group_id: Number(tgt.id), message } : { user_id: Number(tgt.id), message }
-    try {
-      const r = await onebot.call(action, params)
-      if (r && r.message_id !== undefined) {
-        sentIds.add(String(r.message_id))
-        if (sentIds.size > 500) sentIds.delete(sentIds.values().next().value)
-      }
-      bump('sent')
-      return r
-    } catch (error) {
-      bump('errors')
-      log.warn(`发到 ${chatId} 失败：`, error.message)
-      return null
+    const scope = deliveryScope.getStore()
+    const outcome = await trackedSend({ store: receipts, onebot, chatId, action, params,
+      roundId: scope?.roundId, sequence: scope ? ++scope.sequence : 1 })
+    scope?.results.push({ state: outcome.state, persisted: outcome.persisted, receiptId: outcome.receiptId })
+    onResult?.(outcome)
+    const deliveredText = message.filter(s => s.type === 'text').map(s => String(s.data?.text || '')).join('\n')
+    for (const listener of deliveryListeners) {
+      try {
+        Promise.resolve(listener({ chatId, text: deliveredText, state: outcome.state, persisted: outcome.persisted,
+          receiptId: outcome.receiptId, messageId: outcome.messageId, roundId: scope?.roundId }))
+          .catch(() => log.warn('发送证据订阅处理失败；不重发消息'))
+      } catch { log.warn('发送证据订阅处理失败；不重发消息') }
     }
+    if (!outcome.persisted) log.warn('发送回执持久化失败；请核对 quality/receipts，不自动重发')
+    if (outcome.state === 'accepted') {
+        sentIds.add(String(outcome.data.message_id))
+        if (sentIds.size > 500) sentIds.delete(sentIds.values().next().value)
+      bump('sent')
+      return outcome.data
+    }
+    bump('errors')
+    log.warn(`发送状态 ${outcome.state}（${outcome.category}）；未自动重试`)
+    return null
   }
 
   /** replyId：要引用回复的那条 QQ 消息（可选）。 */
@@ -345,14 +377,19 @@ export function createHub({ dsh, getConfig, log, onebot, stickers, tts, buildToo
   }
 
   async function sendVoice(chatId, text) {
+    let outcome
     try {
       const { file, engine } = await tts.speak(text)
       const b64 = readFileSync(file).toString('base64')
-      const r = await sendSegments(chatId, [{ type: 'record', data: { file: 'base64://' + b64 } }], `[语音·${engine}] ${text.slice(0, 40)}`)
+      const r = await sendSegments(chatId, [{ type: 'record', data: { file: 'base64://' + b64 } }], `[语音·${engine}] ${text.slice(0, 40)}`, { onResult: value => { outcome = value } })
       if (r || getConfig().dryRun || !getConfig().enabled) bump('voice')
       if (!r && getConfig().enabled && !getConfig().dryRun) throw new Error('网关没接受语音')
       return true
     } catch (error) {
+      if (outcome?.state === 'unknown' || ['receipt_storage', 'filtered', 'superseded'].includes(outcome?.category)) {
+        log.warn('语音发送结果未知或回执存储不可用，未补发文字')
+        return false
+      }
       log.warn('语音没发出去，改发文字：', error.message)
       await sendText(chatId, text)
       return false
@@ -391,7 +428,8 @@ export function createHub({ dsh, getConfig, log, onebot, stickers, tts, buildToo
     }
     const seg = stickers.segmentFor(item)
     if (!seg) return false
-    await sendSegments(chatId, [...quote(replyId), seg], `[表情] ${item.name || item.md5.slice(0, 8)}`)
+    const sent = await sendSegments(chatId, [...quote(replyId), seg], `[表情] ${item.name || item.md5.slice(0, 8)}`)
+    if (!sent) return false
     stickers.markUsed?.(item.md5)
     bump('stickers')
     return true
@@ -409,10 +447,16 @@ export function createHub({ dsh, getConfig, log, onebot, stickers, tts, buildToo
 
   /** 一轮回复落地：拆条、语音、表情。 */
   async function deliver(chatId, text, opts = {}) {
+    return deliveryScope.run({ roundId: opts.roundId || randomUUID(), sequence: 0, results: [], chatId,
+      inputVersion: opts.inputVersion ?? inputVersions.get(chatId) ?? '', botQQ: opts.botQQ ?? String(getConfig().botQQ || ''),
+      guard: opts.guard }, () => deliverRound(chatId, text, opts))
+  }
+
+  async function deliverRound(chatId, text, opts = {}) {
     const cfg = getConfig()
     if (hooks?.reply) {
       try {
-        const next = await hooks.reply(text, { chatId, userText: opts.userText || '' })
+        const next = await hooks.reply(text, { chatId, userText: opts.userText || '', roundId: deliveryScope.getStore()?.roundId })
         if (next === null) return log.info(`${chatId}：扩展模块拦下了这次回复`)
         if (typeof next === 'string') text = next
       } catch (error) {
@@ -456,7 +500,11 @@ export function createHub({ dsh, getConfig, log, onebot, stickers, tts, buildToo
     }
     // 引用回复：她写的编号换成那条群消息的 QQ 消息 ID（语音条不能带引用，就不引用了）
     const refs = inGroup ? groupRefs.get(chatId.slice(6)) || {} : {}
+    let allItemsAccepted = true
+    let skipped = 0
     for (let i = 0; i < items.length; i++) {
+      if (!currentDelivery()) { allItemsAccepted = false; skipped += items.length - i; break }
+      const before = deliveryScope.getStore().results.length
       const it = items[i]
       const replyId = it.replyTo ? refs[it.replyTo] : undefined
       if (it.replyTo && !replyId) log.debug(`${chatId}：引用的编号 ${it.replyTo} 对不上，正常发`)
@@ -467,9 +515,19 @@ export function createHub({ dsh, getConfig, log, onebot, stickers, tts, buildToo
       } else if (it.kind === 'sticker') await sendSticker(chatId, it.value, replyId)
       else if (it.kind === 'poke') { if (!opts.simulate) await pokeBack(chatId) }
       else if (it.kind === 'image') await sendImage(chatId, it.value)
+      const attempts = deliveryScope.getStore().results.slice(before)
+      if (!attempts.length) skipped++
+      if (!attempts.length || attempts.some(r => r.state !== 'accepted')) allItemsAccepted = false
       if (i < items.length - 1 && !opts.simulate) await sleep(bubbleDelay(items[i + 1].kind === 'text' ? items[i + 1].value : '') * mood().delay)
     }
     if (opts.simulate) return items
+    const results = deliveryScope.getStore().results
+    const delivery = { accepted: results.filter(r => r.state === 'accepted').length,
+      unknown: results.filter(r => r.state === 'unknown').length,
+      failed: results.filter(r => ['rejected', 'not_sent'].includes(r.state)).length,
+      skipped,
+      receiptsPersisted: results.every(r => r.persisted) }
+    if (!delivery.accepted) return // Generated text is not a delivered chat event.
     if (inGroup) {
       const gid = chatId.slice(6)
       const said = (groupSaid.get(gid) || []).filter((t) => Date.now() - t < 3600_000)
@@ -477,10 +535,10 @@ export function createHub({ dsh, getConfig, log, onebot, stickers, tts, buildToo
       groupSaid.set(gid, said)
       groupEngaged.set(gid, Date.now() + ENGAGE_MS) // 在群里说了话 = 加入了话题
     }
-    logChat(chatId, 'bot', items.map((i) => (i.kind === 'text' || i.kind === 'voice' ? i.value : `[${i.kind}]`)).join(' '))
+    if (allItemsAccepted) logChat(chatId, 'bot', items.map((i) => (i.kind === 'text' || i.kind === 'voice' ? i.value : `[${i.kind}]`)).join(' '))
     lastChatAt = Date.now()
-    if (chatId === `private:${cfg.ownerQQ}`) lastBotToOwner = { at: Date.now(), text: items.filter((i) => i.kind === 'text' || i.kind === 'voice').map((i) => i.value).join('\n') }
-    onActivity?.({ kind: 'out', chatId, reply: text, userText: opts.userText || '' })
+    if (allItemsAccepted && chatId === `private:${cfg.ownerQQ}`) lastBotToOwner = { at: Date.now(), text: items.filter((i) => i.kind === 'text' || i.kind === 'voice').map((i) => i.value).join('\n') }
+    if (allItemsAccepted) onActivity?.({ kind: 'out', chatId, reply: text, userText: opts.userText || '', delivery })
   }
 
   // ---------- 盯 DSH 会话：一轮结束就发 ----------
@@ -529,7 +587,7 @@ export function createHub({ dsh, getConfig, log, onebot, stickers, tts, buildToo
       }
       if (!text) return release(chatId)
       // 发完再放开：发送期间来的消息也攒到下一段
-      deliver(chatId, text, { wantVoice, userText: st.lastText || '' }).catch((error) => log.warn('发送出错：', error.message)).finally(() => release(chatId))
+      deliver(chatId, text, { wantVoice, userText: st.lastText || '', roundId: st.roundId, inputVersion: st.inputVersion || '', botQQ: st.botQQ }).catch((error) => log.warn('发送出错：', error.message)).finally(() => release(chatId))
     }
   }
 
@@ -694,6 +752,12 @@ export function createHub({ dsh, getConfig, log, onebot, stickers, tts, buildToo
       return
     }
 
+    // A new allowed input invalidates any remaining old bubbles before async media/hooks.
+    if (msg.kind === 'private') {
+      inputVersions.set(msg.chatId, randomUUID())
+      if (inputVersions.size > 500) inputVersions.delete(inputVersions.keys().next().value)
+    }
+
     // 扩展模块可以先接管这条消息（关键词回复、转给自己的服务……）
     if (hooks?.message) {
       try {
@@ -745,6 +809,8 @@ export function createHub({ dsh, getConfig, log, onebot, stickers, tts, buildToo
         return
       }
       mode = decision.mode
+      inputVersions.set(msg.chatId, randomUUID())
+      if (inputVersions.size > 500) inputVersions.delete(inputVersions.keys().next().value)
       log.info(`群 ${msg.groupId}：${decision.reason} → 交给她`)
     }
 
@@ -775,7 +841,7 @@ export function createHub({ dsh, getConfig, log, onebot, stickers, tts, buildToo
     if (msg.kind === 'private' && msg.userId === cfg.ownerQQ) lastOwnerChatAt = now
     onActivity?.({ kind: 'in', chatId: msg.chatId, userId: msg.userId, nickname: msg.nickname, text, direct: msg.kind === 'private' || msg.mentioned || mode === 'must', owner: isOwner(cfg, msg.userId) })
 
-    enqueue({ chatId: msg.chatId, kind: msg.kind, userId: msg.userId, groupId: msg.groupId, nickname: msg.nickname }, content, msg.userId, wantsVoice(msg.text), mode)
+    enqueue({ chatId: msg.chatId, kind: msg.kind, userId: msg.userId, groupId: msg.groupId, nickname: msg.nickname }, content, msg.userId, wantsVoice(msg.text), mode, [msg.messageId, msg.replyId].filter(Boolean))
   }
 
   /** 把消息里的「[合并转发]」换成里面的聊天记录（最多 40 条，嵌套的转发不再展开）。 */
@@ -849,7 +915,11 @@ export function createHub({ dsh, getConfig, log, onebot, stickers, tts, buildToo
     const fresh = buf.filter((x) => x.t > since).slice(-20)
     const older = buf.filter((x) => x.t <= since).slice(-8)
     groupFedAt.set(chat.groupId, Date.now())
-    const line = (x) => `${x.nick}(${x.uid})${x.at ? '@了你' : ''}：${x.text || '（图片/表情）'}`
+    const line = (x) => {
+      const tag = x.at ? '@了你' : ''
+      const body = x.text ? x.text : (x.at ? '（只@了你，没打字）' : '（图片/表情）')
+      return `${x.nick}(${x.uid})${tag}：${body}`
+    }
     // 新消息带编号，她想专门回某一条时可以引用；编号 → QQ 消息 ID 记下来，发的时候换成引用
     const refs = {}
     const numbered = fresh.map((x, i) => {
@@ -866,7 +936,7 @@ export function createHub({ dsh, getConfig, log, onebot, stickers, tts, buildToo
       `【群聊 ${name}】刚才新说的（${fresh.length} 条）${hint}\n${numbered.join('\n')}\n\n` +
       '把这一段当成整体来回：一般说一两句就好，回给最需要回的那个人或者整个话题，不要一条一条地挨个回。\n' +
       '大多数时候直接说就行。只有想专门接其中某一条、而直接说别人会看不出你在回谁时（比如那条已经被后面的话刷上去了、或者你在回某个人随口一提的事），才在那句话开头写 <reply:编号>，会以「引用回复」发出；一次最多引用一条。'
-    return { text, query, speakers }
+    return { text, query, speakers, sourceMessageIds: fresh.map(x => String(x.mid || '')).filter(Boolean) }
   }
 
   // ---------- 连发合并：人常常一口气发好几句，等对方说完再一起交给她，别一句一回 ----------
@@ -878,10 +948,11 @@ export function createHub({ dsh, getConfig, log, onebot, stickers, tts, buildToo
   const running = new Set() // chatId → 这一轮还在跑（模型 / 工具还没结束，turn/end 之前）；私聊此时新消息直接 steer 进去
   const isBusy = (chatId) => busy.has(chatId) && Date.now() - busy.get(chatId) < BUSY_MAX_MS
 
-  function enqueue(chat, content, senderId, wantVoice, mode = 'must') {
+  function enqueue(chat, content, senderId, wantVoice, mode = 'must', sourceMessageIds = []) {
     const m = getConfig().merge
     const p = pending.get(chat.chatId) || { chat, texts: [], images: [], senders: new Set(), wantVoice: false, timer: null, firstAt: Date.now(), mode, count: 0 }
     p.chat = chat
+    p.sourceMessageIds = [...new Set([...(p.sourceMessageIds || []), ...sourceMessageIds.map(String)])].slice(-40)
     p.count++
     if ((RANK[mode] || 3) > (RANK[p.mode] || 3)) p.mode = mode
     for (const c of content) {
@@ -895,7 +966,8 @@ export function createHub({ dsh, getConfig, log, onebot, stickers, tts, buildToo
     if (!m.enabled) return flush(chat.chatId)
     // 群里大家一来一回说得慢，多等一会儿把一段话攒齐
     const group = chat.kind === 'group'
-    const wait = (group ? m.groupWaitSec : m.waitSec) * 1000
+    const normalWait = (group ? m.groupWaitSec : m.waitSec) * 1000
+    const wait = group && p.mode === 'must' ? Math.min(normalWait, 500) : normalWait
     const max = (group ? m.groupMaxSec : m.maxSec) * 1000
     const left = Math.max(0, max - (Date.now() - p.firstAt))
     p.timer = setTimeout(() => flush(chat.chatId), Math.min(wait, left))
@@ -914,7 +986,7 @@ export function createHub({ dsh, getConfig, log, onebot, stickers, tts, buildToo
       const query = p.texts.map((t) => t.replace(/^【私聊】[^：]*：/, '')).join('\n')
       const [first, ...rest] = [...p.senders]
       try {
-        await pushToSession(p.chat, content, first, { wantVoice: p.wantVoice, extraSenders: rest, queryText: query, steer: true })
+        await pushToSession(p.chat, content, first, { wantVoice: p.wantVoice, extraSenders: rest, queryText: query, steer: true, sourceMessageIds: p.sourceMessageIds })
       } catch (error) {
         bump('errors')
         log.error(`插话进 DSH 失败（${chatId}）：`, error.message)
@@ -924,6 +996,10 @@ export function createHub({ dsh, getConfig, log, onebot, stickers, tts, buildToo
     // 她还在回上一段：先攒着，回完了再交（release 会叫 flush）
     if (isBusy(chatId)) {
       p.waiting = true
+      // Revisit the existing busy deadline even if the host never emits turn/end.
+      p.timer = setTimeout(() => flush(chatId).catch(error => log.warn('等待队列恢复失败：', error.message)),
+        Math.max(1, BUSY_MAX_MS - (Date.now() - busy.get(chatId))))
+      p.timer.unref?.()
       return
     }
     pending.delete(chatId)
@@ -941,6 +1017,7 @@ export function createHub({ dsh, getConfig, log, onebot, stickers, tts, buildToo
       content = [{ type: 'text', text: gp.text }, ...p.images]
       p.query = gp.query
       p.speakers = gp.speakers
+      p.sourceMessageIds = gp.sourceMessageIds
     } else {
       content = [{ type: 'text', text: p.texts.join('\n') }, ...p.images]
     }
@@ -949,7 +1026,7 @@ export function createHub({ dsh, getConfig, log, onebot, stickers, tts, buildToo
       const [first, ...rest] = [...p.senders]
       // 私聊：检索记忆时去掉「【私聊】某某(QQ)：」这个头
       const query = p.query ?? p.texts.map((t) => t.replace(/^【私聊】[^：]*：/, '')).join('\n')
-      await pushToSession(p.chat, content, first, { wantVoice: p.wantVoice, extraSenders: rest, queryText: query, speakers: p.speakers })
+      await pushToSession(p.chat, content, first, { wantVoice: p.wantVoice, extraSenders: rest, queryText: query, speakers: p.speakers, sourceMessageIds: p.sourceMessageIds })
     } catch (error) {
       release(chatId)
       bump('errors')
@@ -1003,6 +1080,8 @@ export function createHub({ dsh, getConfig, log, onebot, stickers, tts, buildToo
   }
 
   async function pushToSession(chat, content, senderId, opts = {}) {
+    const inputVersion = inputVersions.get(chat.chatId) || ''
+    const botQQ = String(getConfig().botQQ || '')
     if (hooks?.prompt) {
       try {
         const next = await hooks.prompt(content, { chat, senderId, ...opts })
@@ -1019,6 +1098,9 @@ export function createHub({ dsh, getConfig, log, onebot, stickers, tts, buildToo
     const { agent, sessionId } = await agentFor(chat)
     const key = sessionKey(sessionId)
     const st = turnState.get(key) || { lastTurn: -1, text: '', senders: new Set() }
+    st.inputVersion = inputVersion
+    st.botQQ = botQQ
+    if (!opts.steer || !st.roundId) st.roundId = randomUUID()
     if (senderId) st.senders.add(String(senderId))
     for (const s of opts.extraSenders || []) st.senders.add(String(s))
     // 上一句也留着：这一句太短（「嗯嗯」「然后呢」）时一起拿去想起相关的事
@@ -1028,6 +1110,8 @@ export function createHub({ dsh, getConfig, log, onebot, stickers, tts, buildToo
     if (opts.wantVoice) st.wantVoice = true
     turnState.set(key, st)
     const admitted = await admit(agent, content)
+    const { inputTextChars, imageCount } = measureContext({ input: admitted })
+    rememberMetrics(key, { inputTextChars, imageCount, roundId: st.roundId, scope: 'plugin_context_only' })
     startTyping(key, chat)
     const message = { id: randomUUID(), role: 'user', content: admitted, source: { kind: SOURCE_KIND } }
     // 正在跑的这一轮：steer = 下一步就看到这句（DSH 界面插话走的也是它）；空闲时照旧 followup 开新一轮
@@ -1080,7 +1164,16 @@ export function createHub({ dsh, getConfig, log, onebot, stickers, tts, buildToo
   }
 
   /** 只让一个聊天重新开始：归档它的会话，下一条消息开新会话。 */
+  function clearPendingChat(chatId) {
+    inputVersions.set(chatId, randomUUID())
+    clearTimeout(pending.get(chatId)?.timer)
+    pending.delete(chatId)
+    busy.delete(chatId)
+    running.delete(chatId)
+  }
+
   function resetChat(chatId) {
+    clearPendingChat(chatId)
     const reg = dsh.workspaceRegistry || dsh.get('workspaceRegistry')
     const m = map()
     const e = m.chats[chatId]
@@ -1088,6 +1181,7 @@ export function createHub({ dsh, getConfig, log, onebot, stickers, tts, buildToo
     Promise.resolve(reg?.archiveSession?.(e.sessionId)).catch((error) => log.debug('归档会话失败：', error.message))
     sessionToChat.delete(sessionKey(e.sessionId))
     turnState.delete(sessionKey(e.sessionId))
+    stopTyping(sessionKey(e.sessionId))
     delete m.chats[chatId]
     saveMap(m)
     log.info(`${chatId} 重新开始`)
@@ -1098,8 +1192,10 @@ export function createHub({ dsh, getConfig, log, onebot, stickers, tts, buildToo
   function resetSessions() {
     const reg = dsh.workspaceRegistry || dsh.get('workspaceRegistry')
     const m = map()
+    for (const chatId of new Set([...pending.keys(), ...busy.keys(), ...Object.keys(m.chats)])) clearPendingChat(chatId)
     let n = 0
     for (const [chatId, e] of Object.entries(m.chats)) {
+      inputVersions.set(chatId, randomUUID())
       try {
         // 可能返回 Promise：必须接住 rejection，未处理的 rejection 会让 DSH 宿主退出
         Promise.resolve(reg?.archiveSession?.(e.sessionId)).catch((error) => log.debug('归档会话失败：', error.message))
@@ -1108,6 +1204,7 @@ export function createHub({ dsh, getConfig, log, onebot, stickers, tts, buildToo
       }
       sessionToChat.delete(sessionKey(e.sessionId))
       turnState.delete(sessionKey(e.sessionId))
+      stopTyping(sessionKey(e.sessionId))
       delete m.chats[chatId]
       n++
     }
@@ -1137,6 +1234,13 @@ export function createHub({ dsh, getConfig, log, onebot, stickers, tts, buildToo
     turnState.set(sessionKey(sessionId), { lastTurn: -1, text: '', senders: new Set(senders.map(String)) })
   }
 
+  function compactionCapability() {
+    try {
+      return { available: typeof dsh.get?.('compaction')?.compactNow === 'function',
+        automaticPolicy: 'not_inspected', invoked: false }
+    } catch { return { available: false, automaticPolicy: 'not_inspected', invoked: false } }
+  }
+
   return {
     /** 这个聊天最近发来的图片 / 表情（新的在后面），可选只要某人发的 */
     recentMedia: (chatId, userId) => (recentMedia.get(String(chatId)) || []).filter((x) => !userId || x.userId === String(userId)),
@@ -1145,7 +1249,16 @@ export function createHub({ dsh, getConfig, log, onebot, stickers, tts, buildToo
     onMessage,
     onPoke,
     onSessionEvent,
+    subscribeDeliveries(listener) {
+      if (typeof listener !== 'function') throw new TypeError('listener must be a function')
+      deliveryListeners.add(listener)
+      return () => deliveryListeners.delete(listener)
+    },
     deliver,
+    proactiveCheckpoint(chatId) {
+      if (pending.has(chatId) || running.has(chatId) || isBusy(chatId)) return null
+      return [inputVersions.get(chatId) || '', lastOwnerChatAt, lastBotToOwner.at].join(':')
+    },
     sendText,
     sendVoice,
     sendVoiceFile,
@@ -1173,6 +1286,8 @@ export function createHub({ dsh, getConfig, log, onebot, stickers, tts, buildToo
     sessions: () => map().chats,
     groupName,
     stats: () => ({ ...stats }),
+    quality: () => ({ scope: 'plugin_context_only', contexts: [...contextMetrics.values()], receipts: receipts.recent(), hostCompaction: compactionCapability(),
+      limitations: ['上下文统计不包含宿主历史和全局工具', 'accepted表示网关接受，不表示客户端已读', '发送超时不自动重试'] }),
     get lastChatAt() { return lastChatAt },
     get lastOwnerChatAt() { return lastOwnerChatAt },
     get lastBotToOwner() { return lastBotToOwner },

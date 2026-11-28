@@ -1,39 +1,19 @@
 #!/bin/bash
-# 装基础依赖：Node 22 + pnpm + ffmpeg + docker
-set -e
-
-echo "=== 检查 Node ==="
-if ! command -v node >/dev/null; then
-  V=22.20.0
-  cd /usr/local
-  curl -fsSL --retry 3 -o /tmp/node22.tar.xz "https://npmmirror.com/mirrors/node/v$V/node-v$V-linux-x64.tar.xz" \
-    || curl -fsSL --retry 3 -o /tmp/node22.tar.xz "https://nodejs.org/dist/v$V/node-v$V-linux-x64.tar.xz"
-  tar -xJf /tmp/node22.tar.xz -C /usr/local
-  mv /usr/local/node-v$V-linux-x64 /usr/local/nodejs22
-  mkdir -p /usr/local/node22bin
-  for b in node npm npx; do ln -sf /usr/local/nodejs22/bin/$b /usr/local/node22bin/$b; done
-  echo 'export PATH=/usr/local/node22bin:$PATH' > /etc/profile.d/node22.sh
-  echo "Node 22 装好了"
-else
-  echo "已有 node: $(node -v)"
+# 装基础依赖；--node-only 仅准备所有 unit 共用的 Node 与 pnpm 路径。
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+source "$SCRIPT_DIR/install-common.sh"
+if [ "${1:-}" != --node-only ] && ! command -v curl >/dev/null; then
+  apt-get update -qq
+  apt-get install -y -qq ca-certificates curl xz-utils
 fi
-
-export PATH=/usr/local/node22bin:$PATH
-
-echo "=== pnpm ==="
-if [ ! -x /usr/local/nodejs22/lib/node_modules/pnpm/bin/pnpm.mjs ]; then
-  npm i -g pnpm@11
-fi
-cat > /usr/local/bin/pnpm <<'EOF'
-#!/bin/sh
-exec /usr/local/nodejs22/bin/node /usr/local/nodejs22/lib/node_modules/pnpm/bin/pnpm.mjs "$@"
-EOF
-chmod +x /usr/local/bin/pnpm
+install_node_runtime "${DAFEIYU_ROOT:-}"
+if [ "${1:-}" = --node-only ]; then exit 0; fi
 
 echo "=== ffmpeg / unzip / curl ==="
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq ffmpeg unzip curl git >/dev/null
+apt-get install -y -qq ffmpeg unzip curl git python3 >/dev/null
 
 echo "=== docker ==="
 if ! command -v docker >/dev/null; then
@@ -51,4 +31,4 @@ echo "=== 时区 ==="
 timedatectl set-timezone Asia/Shanghai 2>/dev/null || true
 
 echo "=== 完成 ==="
-node -v; pnpm -v; ffmpeg -version | head -1; docker --version
+node -v; pnpm -v; ffmpeg -version | sed -n '1p'; docker --version

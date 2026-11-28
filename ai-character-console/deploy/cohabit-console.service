@@ -16,13 +16,9 @@ Environment=DSH_BASE_URL=http://127.0.0.1:63482
 Environment=BOT_DATA_DIR=/run/cohabit-console/bot-data
 Environment=NAPCAT_WEBUI_URL=http://127.0.0.1:6099
 LoadCredential=napcat-webui:/srv/dsh/napcat/data/config/webui.json
-LoadCredential=claude-napcat-webui:/srv/claude-qqbot/napcat/config/webui.json
-LoadCredential=gemini-napcat-webui:/srv/gemini-qqbot/napcat/config/webui.json
 RuntimeDirectory=cohabit-console
 RuntimeDirectoryMode=0750
 BindReadOnlyPaths=/srv/dsh/plugins-data/aurabot/chatlog:/run/cohabit-console/bot-data/chatlog
-BindReadOnlyPaths=/srv/claude-qqbot/plugins-data/aurabot/chatlog:/run/cohabit-console/claude-bot-data/chatlog
-BindReadOnlyPaths=/srv/gemini-qqbot/plugins-data/aurabot/chatlog:/run/cohabit-console/gemini-bot-data/chatlog
 Restart=on-failure
 RestartSec=3
 NoNewPrivileges=true

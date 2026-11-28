@@ -1,0 +1,12 @@
+{
+  "ext": {
+    "memory-retrieval": {
+      "enabled": true,
+      "endpoint": "http://127.0.0.1:18379/embeddings",
+      "model": "BAAI/bge-small-zh-v1.5",
+      "timeoutMs": 4500,
+      "minSimilarity": 0.55,
+      "minRelevance": 0.65
+    }
+  }
+}

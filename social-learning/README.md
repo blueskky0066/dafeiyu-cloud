@@ -15,3 +15,7 @@ Aurabot hub 仅扩展 prompt 钩子的 sourceMessageIds 元数据，不改原始
 数据在各角色 modules-data/social-learning/knowledge/learning.json，文件600，按消息批量写入，退出时刷新；节点突然断电最多丢约1秒的新消息采样。注释修改立即持久化，以revision进行冲突检查，群消息采样不改变注释版本。编辑操作另记入工作台审计。关闭模块后不再注入资料。
 
 验证：`node --test learning.test.mjs`。工作台端另有认证、角色隔离、CSRF和图片访问测试，浏览器验证注释/表情/候选确认/停用/召回预览/手机布局。
+
+## 0.2.0：逐轮参考快照
+
+snapshot(chatId, query, sourceMessageIds, historical?) 供诊断模块记录分析器收到的注释、来源消息片段和表情指纹；历史重分析沿用保存的来源，不从最新聊天替换证据。快照不包含完整模型上下文或原图。新增代码需与理解模块一起更新；模块扫描器以独立代码快照热加载依赖；同时更新相关文件并验证模块状态，保留 NapCat 登录态和模块数据。

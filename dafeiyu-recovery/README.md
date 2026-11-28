@@ -12,4 +12,7 @@
 
 ## 语境学习来源补丁（2026-10-29）
 
-hub-learning.mjs 是当时共享 Aurabot src/chat/hub.js 的完整参考版本，给 prompt 事件传递 sourceMessageIds，覆盖群聊合并、排队和 steer。不同版本应合并来源编号相关改动，不要直接覆盖其他版本的 hub.js；原仓库 plugins/aurabot-src/hub.js 仍保留。dafeiyu-social-understanding 会读取 social-learning.reference，把范围内的人工解释交给分析器。
+hub-learning.mjs 是当时共享 Aurabot src/chat/hub.js 的完整参考版本，给 prompt 事件传递 sourceMessageIds，覆盖群聊合并、排队和 steer。不同版本应合并来源编号相关改动，不要直接覆盖其他版本的 hub.js；当前安装模板 `plugins/aurabot-src/hub.js` 已合并来源编号改动；`hub-learning.mjs` 保留历史参考用途，不应整文件覆盖新版本。安装夹具会对实际输出的 hub 运行来源与学习集成回归。dafeiyu-social-understanding 会读取 social-learning.reference，把范围内的人工解释交给分析器。
+# 2026-11-08：OneBot 发送证据
+
+`call` 可选 `responseEnvelope:true` 返回 data 和协议状态，默认返回形态保持。异常通过 `outcome` 区分 rejected、not_sent、unknown；矛盾状态不认成功，WS 发送抛错清理 pending。配合 hub 的逐气泡回执与未知结果不重发策略使用，部署映射见 [运行质量说明](../runtime-quality/README.md)。本批尚未部署。

@@ -30,6 +30,7 @@ export class DshAdapter {
     }catch(e){const value={status:'offline',source:'unavailable',checkedAt:new Date().toISOString(),error:e.message};if(generation===this.generation){this.cached=value;this.checked=Date.now();}return value;}
   }
   async persona(){const s=await this.state();if(!s.personaId)throw new ApiError('暂时无法读取 DSH 人格',502);return (await this.call('/persona/get?id='+encodeURIComponent(s.personaId))).persona;}
+  async updateMemory(body){const r=await fetch(this.base+'/memory/update',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(8000)});const data=await r.json();if(!r.ok||data.ok===false)throw new ApiError(String(data.message||'记忆更新未完成').slice(0,300),/变化|版本|刷新/.test(data.message)?409:r.ok?400:502);return data;}
   async memories(){return (await this.call('/memories')).items||[];}
   async conversations(){
     let files;try{files=(await readdir(join(this.botDir,'chatlog'))).filter(f=>/^\d{4}-\d{2}-\d{2}\.jsonl$/.test(f)).sort().slice(-3);}catch{throw new ApiError('聊天日志目录不可用',502);}
@@ -37,8 +38,11 @@ export class DshAdapter {
     for(const f of files){const h=await open(join(this.botDir,'chatlog',f),'r');try{const st=await h.stat(),size=Math.min(st.size,512000),buffer=Buffer.alloc(size);const {bytesRead}=await h.read(buffer,0,size,st.size-size);let lines=buffer.subarray(0,bytesRead).toString('utf8').split('\n');if(st.size>size)lines.shift();for(const line of lines){try{rows.push(JSON.parse(line));}catch{}}}finally{await h.close();}}
     return rows.slice(-500).map(r=>({at:r.t,chatId:r.chatId,speaker:r.who,text:r.text,role:r.who==='bot'?'assistant':'user'}));
   }
+  async followup(path,body){if(!['bundle','feedback','agreement'].includes(path))throw new ApiError('未知相处与约定接口');const r=await fetch(this.base+'/ext/conversation-followup/'+path,{method:body===undefined?'GET':'POST',headers:{'content-type':'application/json'},...(body===undefined?{}:{body:JSON.stringify(body)}),signal:AbortSignal.timeout(8000)});const data=await r.json();if(!r.ok||data.ok===false)throw new ApiError(String(data.message||'相处与约定操作未完成').slice(0,300),/版本|变化|刷新/.test(data.message)?409:r.ok?400:502);return data;}
+  async life(path,body){if(!['bundle','profile','state','proposal','restore'].includes(path))throw new ApiError('未知角色生活接口');const r=await fetch(this.base+'/ext/role-life/'+path,{method:body===undefined?'GET':'POST',headers:{'content-type':'application/json'},...(body===undefined?{}:{body:JSON.stringify(body)}),signal:AbortSignal.timeout(8000)});const data=await r.json();if(!r.ok||data.ok===false){const message=String(data.message||'角色生活操作未完成').slice(0,300);throw new ApiError(message,/变化|版本|刷新/.test(message)?409:r.ok?400:502);}return data;}
   async learning(path,body){if(!['bundle','note','preview'].includes(path))throw new ApiError('未知理解接口');const r=await fetch(this.base+'/ext/social-learning/'+path,{method:body===undefined?'GET':'POST',headers:{'content-type':'application/json'},...(body===undefined?{}:{body:JSON.stringify(body)}),signal:AbortSignal.timeout(8000)});const data=await r.json();if(!r.ok||data.ok===false){const message=String(data.message||'理解库操作未完成').slice(0,300);throw new ApiError(message,/已更新|变化|版本/.test(message)?409:r.ok?400:502);}return data;}
   async reconnect(){const result=await jsonFetch(this.base+'/onebot/reconnect',{method:'POST',headers:{'content-type':'application/json'},body:'{}',signal:AbortSignal.timeout(15000)});this.invalidate();return result;}
+  async replayDiagnostic(traceId){const r=await fetch(this.base+'/ext/dafeiyu-social-understanding/replay',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({traceId}),signal:AbortSignal.timeout(9000)});const data=await r.json();if(!r.ok||data.ok===false)throw new ApiError(String(data.message||'重分析未完成').slice(0,300),r.ok?409:502);return data;}
   async diagnostics(){return this.call('/ext/dafeiyu-social-understanding/traces');}
   async understanding(){return this.call('/ext/dafeiyu-social-understanding/status');}
 }
@@ -58,6 +62,10 @@ export async function generate(character,key,system,messages,fetcher=jsonFetch){
     endpoint=base+'/responses';body={model,instructions:system,input:messages.map(m=>({role:m.role,content:m.text})),max_output_tokens:1500,store:false};
   }else{endpoint=base+'/chat/completions';body={model,messages:[{role:'system',content:system},...messages.map(m=>({role:m.role,content:m.text}))],max_tokens:1500};}
   const j=await fetcher(endpoint,{method:'POST',headers,body:JSON.stringify(body),signal:AbortSignal.timeout(45000)});
+  if(protocol==='responses'&&(j.error||(j.status!=null&&j.status!=='completed'))){
+    const reason=j.error?.message||j.error?.code||(typeof j.error==='string'?j.error:'')||j.incomplete_details?.reason||j.status;
+    throw new ApiError((j.status==='incomplete'?'模型回复未完成':'模型请求未成功')+'：'+String(reason||'上游返回错误').slice(0,300),502);
+  }
   const text= protocol==='anthropic-messages'?(j.content||[]).filter(c=>c.type==='text').map(c=>c.text||'').join(''):protocol==='gemini'?(j.candidates?.[0]?.content?.parts||[]).map(p=>p.text||'').join(''):protocol==='responses'?(j.output||[]).filter(i=>i.type==='message').flatMap(i=>i.content||[]).filter(i=>i.type==='output_text').map(i=>i.text).join(''):j.choices?.[0]?.message?.content;
   if(typeof text!=='string'||!text.trim())throw new ApiError('模型没有返回可显示的文字，请检查模型设置',502);
   return {text:text.slice(0,20000),usage:j.usage||j.usageMetadata||null};

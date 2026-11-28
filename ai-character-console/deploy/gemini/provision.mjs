@@ -5,7 +5,9 @@ import {randomBytes} from 'node:crypto';
 import {execFileSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {Store} from '/opt/cohabit-console/current/lib/store.mjs';
-const HOME_DIR='/srv/gemini-qqbot', QQ='1159873127';
+import {syncRuntimeDropins} from '../runtime-dropins.mjs';
+const HOME_DIR='/srv/gemini-qqbot', QQ=process.env.GEMINI_BOT_QQ;
+if (!/^\d{5,20}$/.test(QQ || '')) throw Error('Set GEMINI_BOT_QQ to the intended role account');
 if(process.getuid()!==0)throw Error('Run as root');
 if(existsSync(HOME_DIR))throw Error('Gemini directory already exists; inspect before changing');
 const store=new Store('/var/lib/cohabit-console');
@@ -31,7 +33,8 @@ try{
  save('credentials/model.env','GEMINI_GATEWAY_KEY='+JSON.stringify(apiKey)+'\n',{owner:false});
  const onebotToken=randomBytes(24).toString('hex');
  const groups=(primary.allow?.groups||[]).map(String);
- const config={enabled:false,dryRun:false,setupDone:true,botQQ:QQ,ownerQQ:primary.ownerQQ,ownerName:primary.ownerName||'Kira',ownerLevel:'chat',persona:{current:'gemini'},model:{provider:'gemini-gateway',model:'gemini-subscription',reasoningEffort:'low'},allow:{private:[],groups},ignoreQQ:[...new Set([String(primary.botQQ),'2083346400',...(primary.ignoreQQ||[]).map(String)])],snowluma:{autoStart:false,autoAttach:false,httpUrl:'',wsUrl:'ws://127.0.0.1:3021',httpToken:'',wsToken:onebotToken},group:{wakeWords:['Gemini','gemini','小双','双子'],interjectChance:0,quietHours:[],overrides:{}},voice:{enabled:false,asr:false},stickers:{enabled:false,collect:false},diary:{enabled:false},speakUp:{enabled:false},qzoneSocial:{enabled:false},bili:{enabled:false,autoBrowse:false},song:{enabled:false},mood:{enabled:false,judge:false},memory:{enabled:true,dailyConsolidate:true},modules:{},ext:{'dafeiyu-social-understanding':{enabled:false,mode:'active',groupIds:groups}},bridge:{http:false,dshTools:false}};
+ const claudeQQ=store.get('claude')?.qqAccount;
+ const config={enabled:false,dryRun:false,setupDone:true,botQQ:QQ,ownerQQ:primary.ownerQQ,ownerName:primary.ownerName||'Kira',ownerLevel:'chat',persona:{current:'gemini'},model:{provider:'gemini-gateway',model:'gemini-subscription',reasoningEffort:'low'},allow:{private:[],groups},ignoreQQ:[...new Set([String(primary.botQQ),...(claudeQQ ? [String(claudeQQ)] : []),...(primary.ignoreQQ||[]).map(String)])],snowluma:{autoStart:false,autoAttach:false,httpUrl:'',wsUrl:'ws://127.0.0.1:3021',httpToken:'',wsToken:onebotToken},group:{wakeWords:['Gemini','gemini','小双','双子'],interjectChance:0,quietHours:[],overrides:{}},voice:{enabled:false,asr:false},stickers:{enabled:false,collect:false},diary:{enabled:false},speakUp:{enabled:false},qzoneSocial:{enabled:false},bili:{enabled:false,autoBrowse:false},song:{enabled:false},mood:{enabled:false,judge:false},memory:{enabled:true,dailyConsolidate:true},modules:{},ext:{'dafeiyu-social-understanding':{enabled:false,mode:'active',groupIds:groups}},bridge:{http:false,dshTools:false}};
  for(const id of ['voice','song','imagegen','stickers','diary','speakup','qzone-social','bili','group-admin','mood'])config.modules[id]={enabled:false};
  save('plugins-data/aurabot/config.json',config,{json:true});
  save('plugins-data/aurabot/personas/gemini.md','---\nname: Gemini\ntags: [独立角色, 温和, 敏锐]\n---\n\n'+(role.persona||'你是 Gemini，Kira 的独立 AI 伙伴。好奇、机敏、坦诚，日常自然简短，认真问题清楚作答。只使用当前角色自己的会话与记忆。')+'\n');
@@ -54,6 +57,8 @@ try{
  bindings.gemini={baseUrl:'http://127.0.0.1:63484',botDir:'/run/cohabit-console/gemini-bot-data',napcatUrl:'http://127.0.0.1:6097',credentialName:'gemini-napcat-webui'};
  store.setting('runtime-bindings',JSON.stringify(bindings));
  save('provisioned.json',{qqAccount:QQ,model:'gemini-subscription',createdAt:new Date().toISOString(),runtimePort:63484,webuiPort:6097},{json:true});
+ syncRuntimeDropins();
  execFileSync('systemctl',['daemon-reload']);execFileSync('systemctl',['enable','--now','gemini-qqbot']);
+ execFileSync('systemctl',['try-restart','cohabit-console.service']);
  console.log(JSON.stringify({provisioned:true,qqAccount:QQ,model:'gemini-subscription',waitingForPhoneLogin:true}));
 }finally{store.close();}

@@ -1,0 +1,37 @@
+name: Maintenance regression
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.20.0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+        working-directory: ai-character-console
+      - run: python -m pip install playwright && python -m playwright install --with-deps chromium
+      - run: python scripts/validate-local-review.py all "$RUNNER_TEMP/dsh-regression"
+      - name: Print failed checks
+        if: failure()
+        shell: bash
+        run: |
+          python - <<'PYTHON'
+          import json, os
+          from pathlib import Path
+          folder = Path(os.environ['RUNNER_TEMP']) / 'dsh-regression'
+          result = folder / 'all-results.json'
+          for check in json.loads(result.read_text()) if result.exists() else []:
+              if check['exit_code']:
+                  log = (folder / (check['name'] + '.txt')).read_text()
+                  for line in log.splitlines():
+                      if 'not ok' in line or 'error:' in line or 'FAILED' in line:
+                          print(line)
+                  print(log[-3500:])
+          PYTHON

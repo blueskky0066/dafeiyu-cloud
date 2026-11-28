@@ -1,6 +1,8 @@
+import {servePublicFile} from './lib/static-files.mjs';
+import {memoryFingerprint,policyFor,memoryKinds,validatePrivacy} from './lib/memory-policy.mjs';
 import http from 'node:http';
 import { fileURLToPath } from 'node:url';
-import { resolve, join, extname } from 'node:path';
+import { resolve, join } from 'node:path';
 import { readFileSync, existsSync, writeFileSync } from 'node:fs';
 import { randomBytes, scryptSync, timingSafeEqual, createHash } from 'node:crypto';
 import { Store } from './lib/store.mjs';
@@ -19,7 +21,7 @@ function passwordValid(p,h){const [salt,value]=(h||'').split(':');return !!salt&
 const requireText=(v,label,max=20000)=>{if(typeof v!=='string'||!v.trim()||v.length>max)throw new ApiError(label+'不能为空且长度必须小于 '+max);return v.trim();};
 const versionOf=b=>{if(!Number.isInteger(b.version)||b.version<1)throw new ApiError('缺少有效的配置版本');return b.version;};
 export function createApp(options={}) {
- const store=options.store||new Store(options.dataDir||process.env.CONSOLE_DATA_DIR||join(ROOT,'.data'));
+ const store=options.store||new Store(options.dataDir||process.env.CONSOLE_DATA_DIR||join(ROOT,'.data'),{primaryQQ:options.primaryQQ});
  const dsh=options.dsh||new DshAdapter({baseUrl:process.env.DSH_BASE_URL,botDir:process.env.BOT_DATA_DIR});
  const napcat=options.napcat||new NapcatAdapter();
  const runtimes=createRuntimeRegistry({store,dsh,napcat,extra:options.runtimes});
@@ -92,13 +94,8 @@ export function createApp(options={}) {
    const url=new URL(req.url,'http://localhost'),path=url.pathname;
    const write=!['GET','HEAD','OPTIONS'].includes(req.method);
    if(write&&req.headers.origin&&req.headers.origin!==`http://${req.headers.host}`&&req.headers.origin!==`https://${req.headers.host}`)throw new ApiError('来源校验失败',403);
-   if(!path.startsWith('/api/')){
-    if(req.method!=='GET'&&req.method!=='HEAD')throw new ApiError('不支持的请求方法',405);
-    const files={'/':'index.html','/index.html':'index.html','/app.js':'app.js','/world-editor.js':'world-editor.js','/learning-editor.js':'learning-editor.js','/style.css':'style.css','/favicon.svg':'favicon.svg'};
-    const file=files[path];if(!file)throw new ApiError('页面不存在',404);
-    const content=readFileSync(join(ROOT,'public',file));res.writeHead(200,{'content-type':{'.html':'text/html; charset=utf-8','.js':'text/javascript; charset=utf-8','.css':'text/css; charset=utf-8','.svg':'image/svg+xml'}[extname(file)],'cache-control':'no-cache'});return res.end(req.method==='HEAD'?undefined:content);
-   }
-   if(path==='/api/health'&&req.method==='GET')return send(res,200,{ok:true,version:'0.4.1'});
+   if(!path.startsWith('/api/')) return servePublicFile(req, res, path, ROOT);
+   if(path==='/api/health'&&req.method==='GET')return send(res,200,{ok:true,version:'0.8.0'});
    if(path==='/api/auth'&&req.method==='GET'){const s=session(req);return send(res,200,{authenticated:!!s,needsSetup:!store.setting('password'),csrf:s?.csrf});}
    if((path==='/api/login'||path==='/api/setup')&&req.method==='POST'){
     const ip=req.socket.remoteAddress||'unknown',rate=attempts.get(ip)||{count:0,until:Date.now()+600000};if(rate.count>=8&&rate.until>Date.now())throw new ApiError('尝试次数过多，请稍后重试',429);if(rate.until<Date.now()){rate.count=0;rate.until=Date.now()+600000;}rate.count++;attempts.set(ip,rate);
@@ -155,10 +152,49 @@ export function createApp(options={}) {
    if(action==='diagnostics/feedback'&&req.method==='POST'){
     if(!isDsh(c))throw new ApiError('此角色暂未接入聊天诊断',409);
     const b=await body(req),traceId=requireText(b.traceId,'诊断编号',80);
-    if(!['合理','误解对象','抢话','表达刻意','其他'].includes(b.label))throw new ApiError('请选择有效的标注');
+    if(!['合理','误解对象','抢话','表达刻意','像客服','重复回复','串人设','误解表情','其他'].includes(b.label))throw new ApiError('请选择有效的标注');
     if(b.note!==undefined&&(typeof b.note!=='string'||b.note.length>1000))throw new ApiError('备注过长');
     const records=await runtimeDsh.diagnostics();if(!(records.items||[]).some(r=>r.id===traceId))throw new ApiError('诊断记录不存在或已过保留期限',404);
     store.saveTraceFeedback(id,traceId,b.label,b.note||'');return send(res,200,{ok:true});
+   }
+   if(['diagnostics/correction','diagnostics/replay'].includes(action)&&req.method==='POST'){
+    if(!isDsh(c))throw new ApiError('此角色暂未接入聊天诊断',409);
+    const b=await body(req),traceId=requireText(b.traceId,'诊断编号',80);
+    const records=await runtimeDsh.diagnostics(),trace=(records.items||[]).find(r=>r.id===traceId);
+    if(!trace)throw new ApiError('诊断记录不存在或已过保留期限',404);
+    // Revalidate the allowed chat at save time; no private or character-wide promotion.
+    const bundle=await learningCall('bundle');if(!bundle.chats.includes(trace.chatId))throw new ApiError('诊断所属聊天已停用',409);
+    if(action==='diagnostics/replay'){
+     if(!trace.references||trace.kind!=='turn')throw new ApiError('此旧记录缺少来源快照，请使用升级后产生的对话',409);
+     const result=runtimeDsh.replayDiagnostic?await runtimeDsh.replayDiagnostic(traceId):await runtimeDsh.call('/ext/dafeiyu-social-understanding/replay',{traceId});
+     if(result.ok===false)throw new ApiError(result.message||'重分析未完成',409);store.audit(id,'诊断已重分析','仅后台，不发送QQ');return send(res,200,result);
+    }
+    if(!Number.isInteger(b.revision)||b.revision<1)throw new ApiError('缺少理解库版本');
+    if(!['meaning','expression'].includes(b.kind))throw new ApiError('请选择含义或表达方式');
+    const explanation=requireText(b.explanation,'纠正说明',1200),trigger=typeof b.trigger==='string'?b.trigger.trim():'';
+    if(trigger.length>200)throw new ApiError('触发说法过长');
+    const imageKey=typeof b.imageKey==='string'?b.imageKey:'';
+    if(imageKey&&!(trace.references?.images||[]).includes(imageKey))throw new ApiError('表情不属于这轮来源消息');
+    if(!trigger&&!imageKey)throw new ApiError('请指定触发说法或本轮表情');
+    const result=await learningCall('note',{revision:b.revision,note:{kind:b.kind,scope:'chat',chatId:trace.chatId,trigger,imageKey,quote:String(trace.query||trace.input||'').slice(0,1000),explanation,enabled:true}});
+    if(result.ok===false)throw new ApiError(result.message||'纠正未保存',409);store.audit(id,'诊断纠正已接入语境库',traceId);return send(res,200,result);
+   }
+   if((action==='followup'&&req.method==='GET')||(req.method==='POST'&&['followup/feedback','followup/agreement'].includes(action))){
+    if(!isDsh(c))throw new ApiError('角色尚未接入运行系统',409);
+    const suffix=action==='followup'?'bundle':action.slice(9),b=req.method==='POST'?await body(req):undefined;
+    if(b&&(!Number.isInteger(b.revision)||b.revision<1))throw new ApiError('缺少相处与约定版本');
+    const result=runtimeDsh.followup?await runtimeDsh.followup(suffix,b):await runtimeDsh.call('/ext/conversation-followup/'+suffix,b);
+    if(result.ok===false)throw new ApiError(result.message||'相处与约定未保存',/版本|变化|刷新/.test(result.message)?409:400);
+    if(b)store.audit(id,suffix==='feedback'?'相处反馈已审阅':'聊天约定已人工核对',String(b.id||'').slice(0,80));return send(res,200,result);
+   }
+   if((action==='life'&&req.method==='GET')||(req.method==='POST'&&['life/profile','life/state','life/proposal','life/restore'].includes(action))){
+    if(!isDsh(c))throw new ApiError('角色尚未接入运行系统',409);
+    const suffix=action==='life'?'bundle':action.slice(5),payload=req.method==='POST'?await body(req):undefined;
+    const result=runtimeDsh.life?await runtimeDsh.life(suffix,payload):await runtimeDsh.call('/ext/role-life/'+suffix,payload);
+    if(result.ok===false)throw new ApiError(result.message||'角色生活操作未完成',/变化|版本|刷新/.test(result.message)?409:400);
+    if(req.method==='POST')store.audit(id,{'profile':'稳定设定已确认','state':'角色近况已修改','proposal':'偏好候选已审阅','restore':'角色生活历史已恢复'}[suffix],payload?.chatId||'');
+    if(suffix==='bundle'){let persona=null;try{const p=await runtimeDsh.persona();persona={name:p.name||p.id,body:String(p.body||'').slice(0,12000)};}catch{}return send(res,200,{...result,persona});}
+    return send(res,200,result);
    }
    if(action==='learning'&&req.method==='GET'){
     if(!isDsh(c))throw new ApiError('角色尚未接入运行系统',409);
@@ -183,7 +219,7 @@ export function createApp(options={}) {
    if(action==='world'&&req.method==='GET'){
     if(!isDsh(c))throw new ApiError('角色尚未接入运行系统',409);
     const card=await runtimeValue('world-card',runtimeDsh),states=await runtimeDsh.call('/ext/claude-world/editor/states');
-    return send(res,200,{card,hash:fingerprint(card),states:(states.items||[]).map(value=>({value,hash:fingerprint(value)}))});
+    return send(res,200,{card,hash:fingerprint(card),lifeManaged:!!states.managedByLife,states:(states.items||[]).map(value=>({value,hash:fingerprint(value)}))});
    }
    if(action==='world/card'&&req.method==='POST'){
     if(!isDsh(c))throw new ApiError('角色尚未接入运行系统',409);
@@ -228,14 +264,23 @@ export function createApp(options={}) {
    }
    if(action==='persona/hash'&&req.method==='GET'){const p=await runtimeDsh.persona();return send(res,200,{hash:hash(p.raw)});}
    if(action==='conversations'&&req.method==='GET')return send(res,200,{items:isDsh(c)?await runtimeDsh.conversations():[],source:isDsh(c)?'live':'local'});
-   if(action==='memories'&&req.method==='GET')return send(res,200,{items:isDsh(c)?await runtimeDsh.memories():store.memories(id),source:isDsh(c)?'live':'local'});
-   if(action==='memories'&&req.method==='POST'){const b=await body(req),text=requireText(b.text,'记忆',4000);if(isDsh(c)){const result=await runtimeDsh.call('/memory/add',{text,importance:0.6});store.audit(id,'DSH 记忆已添加');return send(res,201,{ok:true,result});}return send(res,201,{memory:store.addMemory(id,text)});}
+   if(action==='memories'&&req.method==='GET')return send(res,200,{items:isDsh(c)?(await runtimeDsh.memories()).map(m=>({...m,version:memoryFingerprint(m),policy:policyFor(m,'')})):store.memories(id),source:isDsh(c)?'live':'local'});
+   if(action==='memories'&&req.method==='POST'){const b=await body(req),text=requireText(b.text,'记忆',isDsh(c)?200:4000);if(isDsh(c)){const result=await runtimeDsh.call('/memory/add',{text,importance:0.6});store.audit(id,'DSH 记忆已添加');return send(res,201,{ok:true,result});}return send(res,201,{memory:store.addMemory(id,text)});}
+   if(action.startsWith('memories/')&&req.method==='PATCH'){
+    if(!isDsh(c))throw new ApiError('此角色尚未接入可编辑的运行记忆',409);
+    const mid=decodeURIComponent(action.slice(9)),b=await body(req),items=await runtimeDsh.memories(),old=items.find(m=>String(m.id)===mid);
+    if(!old)throw new ApiError('记忆不存在',404);if(b.baseVersion!==memoryFingerprint(old))throw new ApiError('记忆内容已变化，请刷新后保存',409);
+    const text=requireText(b.text,'记忆内容',200);if(!memoryKinds.includes(b.kind))throw new ApiError('记忆性质无效');let privacy;try{privacy=validatePrivacy(b.privacy);}catch(e){throw new ApiError(e.message);}
+    const payload={id:mid,text,kind:b.kind,privacy,expectedFingerprint:b.baseVersion};
+    const result=runtimeDsh.updateMemory?await runtimeDsh.updateMemory(payload):await runtimeDsh.call('/memory/update',payload);if(result.ok===false)throw new ApiError(result.message||'记忆未更新',409);
+    store.audit(id,'记忆含义与转述边界已纠正',b.kind);return send(res,200,{ok:true});
+   }
    if(action.startsWith('memories/')&&req.method==='DELETE'){const mid=decodeURIComponent(action.slice(9));if(isDsh(c)){const result=await runtimeDsh.call('/memory/delete',{id:mid});store.audit(id,'DSH 记忆已删除');return send(res,200,{ok:true,result});}store.deleteMemory(id,mid);return send(res,200,{ok:true});}
    if(action==='understanding'&&req.method==='GET'){if(!isDsh(c))return send(res,200,{supported:false});const u=await runtimeDsh.understanding();return send(res,200,{supported:true,...u,hash:fingerprint(u.settings)});}
    if(action==='understanding'&&req.method==='PATCH'){
     if(!isDsh(c))throw new ApiError('此角色未接入群聊理解模块');const b=await body(req);if(typeof b.enabled!=='boolean'||!['observe','active'].includes(b.mode))throw new ApiError('无效的模块设置');
     const live=await runtimeDsh.understanding();if(b.baseHash!==fingerprint(live.settings))throw new ApiError('理解模块设置已变化，请刷新后重试',409);
-    const settings={...live.settings,enabled:b.enabled,mode:b.mode};await applyRuntime(id,'understanding','群聊理解设置已修改',live.settings,settings);return send(res,200,{ok:true});
+    if(b.privateDiagnostics!==undefined&&typeof b.privateDiagnostics!=='boolean')throw new ApiError('私聊诊断设置无效');const settings={...live.settings,enabled:b.enabled,mode:b.mode,...(b.privateDiagnostics!==undefined?{privateDiagnostics:b.privateDiagnostics}:{})};await applyRuntime(id,'understanding','群聊理解设置已修改',live.settings,settings);return send(res,200,{ok:true});
    }
    if(action==='group'&&req.method==='GET'){if(!isDsh(c))throw new ApiError('此角色尚未绑定 QQ 运行系统',409);const s=await runtimeDsh.state(true);if(!s.configGroup)throw new ApiError('无法读取群设置',502);return send(res,200,{group:s.configGroup,hash:fingerprint(s.configGroup)});}
    if(action==='group'&&req.method==='PATCH'){

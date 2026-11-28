@@ -1,0 +1,1 @@
+测试专用：2026-11-06 从已部署 dsh-xiaoheihe 的 lib/automation.js、lib/generator.js 及 tests/automation.test.mjs 取得的固定保护集。不是生产载荷，不含运行数据或凭据。测试显式注入媒体/API/模型替身。automation.js 原 SHA-256 为 bd420d5df33a1a4dda9edadaed330bb44ed2d41f92b0c8c211df7d80f92e7826；仅通过 apply.mjs 生成被测候选，保留原版作前后对照。

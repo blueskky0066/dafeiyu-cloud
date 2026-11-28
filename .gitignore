@@ -39,3 +39,8 @@ Thumbs.db
 .env.*
 !.env.example
 *.tar.gz
+
+# 本机维护指引、双终端记录及历史复审快照
+/AGENTS.md
+/docs/handoff/
+/docs/review-evidence/

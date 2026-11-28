@@ -5,7 +5,9 @@ import {randomBytes} from 'node:crypto';
 import {execFileSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {Store} from '/opt/cohabit-console/current/lib/store.mjs';
-const HOME_DIR='/srv/claude-qqbot', QQ='2083346400';
+import {syncRuntimeDropins} from '../runtime-dropins.mjs';
+const HOME_DIR='/srv/claude-qqbot', QQ=process.env.CLAUDE_BOT_QQ;
+if (!/^\d{5,20}$/.test(QQ || '')) throw Error('Set CLAUDE_BOT_QQ to the intended role account');
 if(process.getuid()!==0)throw Error('Run as root');
 if(existsSync(HOME_DIR))throw Error('Claude directory already exists; inspect before changing');
 const store=new Store('/var/lib/cohabit-console');
@@ -54,6 +56,8 @@ try{
  bindings.claude={baseUrl:'http://127.0.0.1:63483',botDir:'/run/cohabit-console/claude-bot-data',napcatUrl:'http://127.0.0.1:6098',credentialName:'claude-napcat-webui'};
  store.setting('runtime-bindings',JSON.stringify(bindings));
  save('provisioned.json',{qqAccount:QQ,model:role.config.model,createdAt:new Date().toISOString(),runtimePort:63483,webuiPort:6098},{json:true});
+ syncRuntimeDropins();
  execFileSync('systemctl',['daemon-reload']);execFileSync('systemctl',['enable','--now','claude-qqbot']);
+ execFileSync('systemctl',['try-restart','cohabit-console.service']);
  console.log(JSON.stringify({provisioned:true,qqAccount:QQ,model:role.config.model,waitingForPhoneLogin:true}));
 }finally{store.close();}

@@ -3,13 +3,19 @@ import { randomBytes, randomUUID, createCipheriv, createDecipheriv } from 'node:
 import { mkdirSync, readFileSync, writeFileSync, existsSync, chmodSync } from 'node:fs';
 import { join } from 'node:path';
 export class Store {
-  constructor(dir) {
+  constructor(dir, {primaryQQ = process.env.DSH_BOT_QQ || ''} = {}) {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     this.dir = dir;
     const keyFile = join(dir, 'encryption.key');
-    if (!existsSync(keyFile)) writeFileSync(keyFile, randomBytes(32), { mode: 0o600 });
+    const dbFile = join(dir, 'console.sqlite');
+    if (!existsSync(keyFile)) {
+      if (existsSync(dbFile)) throw Error('恢复控制台前请将原 encryption.key 与数据库一并还原');
+      try { writeFileSync(keyFile, randomBytes(32), {mode: 0o600, flag: 'wx'}); }
+      catch (error) { if (error.code !== 'EEXIST') throw error; }
+    }
     this.key = readFileSync(keyFile);
-    this.db = new DatabaseSync(join(dir, 'console.sqlite'));
+    if (this.key.length !== 32) throw Error('控制台 encryption.key 无效，请恢复原密钥');
+    this.db = new DatabaseSync(dbFile);
     chmodSync(join(dir, 'console.sqlite'), 0o600);
     this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;
       CREATE TABLE IF NOT EXISTS characters (id TEXT PRIMARY KEY, name TEXT NOT NULL, provider TEXT NOT NULL, color TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '', persona TEXT NOT NULL DEFAULT '', qq_account TEXT NOT NULL DEFAULT '', config TEXT NOT NULL DEFAULT '{}', secret TEXT, version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
@@ -17,12 +23,23 @@ export class Store {
       CREATE TABLE IF NOT EXISTS revisions (id TEXT PRIMARY KEY, character_id TEXT NOT NULL REFERENCES characters(id), version INTEGER NOT NULL, snapshot TEXT NOT NULL, created_at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS memories (id TEXT PRIMARY KEY, character_id TEXT NOT NULL REFERENCES characters(id), text TEXT NOT NULL, created_at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, character_id TEXT NOT NULL REFERENCES characters(id), session_id TEXT NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL, created_at TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS messages_session ON messages(character_id,session_id);
       CREATE TABLE IF NOT EXISTS audit (id TEXT PRIMARY KEY, character_id TEXT, action TEXT NOT NULL, detail TEXT NOT NULL, created_at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS trace_feedback (character_id TEXT NOT NULL REFERENCES characters(id), trace_id TEXT NOT NULL, label TEXT NOT NULL, note TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY(character_id,trace_id));
       CREATE TABLE IF NOT EXISTS runtime_changes (id TEXT PRIMARY KEY, character_id TEXT NOT NULL REFERENCES characters(id), kind TEXT NOT NULL, title TEXT NOT NULL, before_json TEXT NOT NULL, after_json TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL);
     `);
-    if (!this.db.prepare('SELECT id FROM characters LIMIT 1').get()) this.seed();
+    try {
+      for (const row of this.db.prepare('SELECT secret FROM characters WHERE secret IS NOT NULL').all()) this.unseal(row.secret);
+    } catch {
+      this.db.close();
+      throw Error('凭据解密核验失败，请恢复与数据库配套的 encryption.key');
+    }
+    if (!this.db.prepare('SELECT id FROM characters LIMIT 1').get()) this.seed(primaryQQ);
+    else if (primaryQQ && /^\d{5,20}$/.test(primaryQQ) && this.get('dafeiyu')?.qqAccount === '') {
+      const main = this.get('dafeiyu');
+      this.update(main.id, {qqAccount: primaryQQ}, main.version);
+    }
   }
   seal(text) {
     if (!text) return null;
@@ -35,9 +52,10 @@ export class Store {
     const b = Buffer.from(value, 'base64'), d = createDecipheriv('aes-256-gcm', this.key, b.subarray(0, 12));
     d.setAuthTag(b.subarray(12,28)); return Buffer.concat([d.update(b.subarray(28)), d.final()]).toString('utf8');
   }
-  seed() {
+  seed(primaryQQ) {
+    if (!/^\d{5,20}$|^$/.test(primaryQQ)) throw Error('DSH_BOT_QQ 格式无效');
     const defaults = [
-      ['dafeiyu','大肥鱼','dsh','blue','住在 QQ 里的大肥鱼，有自己的心情与日常。','2708089138',{model:'deepseek-v4.1-flash',baseUrl:'http://127.0.0.1:8377/v1',protocol:'chat-completions'}],
+      ['dafeiyu','大肥鱼','dsh','blue','住在 QQ 里的大肥鱼，有自己的心情与日常。',primaryQQ,{model:'deepseek-v4.1-flash',baseUrl:'http://127.0.0.1:8377/v1',protocol:'chat-completions'}],
       ['gemini','Gemini','gemini','violet','独立的身份与记忆，等待建立连接。','',{model:'',baseUrl:'https://generativelanguage.googleapis.com/v1beta',protocol:'gemini'}],
       ['grok','Grok','grok','orange','独立的身份与记忆，等待建立连接。','',{model:'',baseUrl:'https://api.x.ai/v1',protocol:'responses'}],
       ['chatgpt','ChatGPT','openai','green','独立的身份与记忆，等待建立连接。','',{model:'',baseUrl:'https://api.openai.com/v1',protocol:'responses'}]

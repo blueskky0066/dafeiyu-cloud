@@ -26,7 +26,7 @@ test('existing database requires its own key and keeps the bound account on rest
  assert.ok(store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='messages_session'").get());
  store.message('grok','session-a','user','first');
  store.message('grok','session-b','user','other session');
- store.message('claude','session-a','user','other character');
+ store.message('gemini','session-a','user','other character');
  store.message('grok','session-a','assistant','second');
  assert.deepEqual(store.messages('grok','session-a').map(row=>row.text),['first','second']);
  const plan=store.db.prepare('EXPLAIN QUERY PLAN SELECT rowid FROM messages WHERE character_id=? AND session_id=? ORDER BY rowid DESC LIMIT 40').all('grok','session-a');

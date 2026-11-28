@@ -18,3 +18,9 @@
 - 验证命令、所用版本、实际结果、失败时的副作用及未覆盖的真实环境。
 - 版本目录、回滚回执、备份位置、具体恢复入口，以及回滚后要重验的指标。
 - 部署状态、远端与本地差异、下一位维护者仍需完成的操作。
+
+## 网关源码导航
+
+`createProxyServer` 负责 HTTP 路由。模型清单和单模型详情分别由 `sendModelList`、`sendModelDetail` 提供。三个推理协议入口是 `handleChat`、`handleResponses` 和 `handleMessages`。变更流式终态时，同时运行 `gateway/terminal-state.test.mjs`、`gateway/messages.test.mjs` 和相邻协议测试。发布器复制单文件网关，修改依赖结构时也要更新安装和恢复清单。
+
+插件的上游仓库和提交见 `scripts/plugins.lock`。随源码分发的 Aurabot 和小黑盒测试夹具保留上游许可，见 `plugins/aurabot-src/LICENSE` 和 `plugins/heybox-refresh/fixtures/LICENSE`。整个项目的授权范围应由权利人确认。

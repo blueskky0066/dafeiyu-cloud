@@ -1,6 +1,6 @@
 # 共栖 · AI 角色管理台
 
-为大肥鱼、Gemini、Grok、ChatGPT 等独立 AI 角色提供一个私人管理空间。版本 0.8.0，2026-10-30。
+为大肥鱼、Gemini、Grok、ChatGPT 等独立 AI 角色提供一个私人管理空间。源码版本见 `package.json`。部署、数据恢复和验证步骤见下文。
 
 ## 0.8.0：相处反馈与聊天约定
 
@@ -102,8 +102,8 @@ DSH 接口地址是部署配置，浏览器不能任意代理 DSH 接口。新�
 - `npm test`：登录与请求校验、凭据隔离、记忆隔离、跨角色删除保护、配置冲突与恢复、QQ账号唯一性、试聊隔离、群设置更新和API协议映射。
 - `python3 test/browser_qa.py`：独立临时数据库，验证登录、创建角色、保存配置、人格差异预览、记忆添加与隔离、对话模式、筛选、设置、手机布局和退出。截图位于 test-results/，其中为隔离的测试环境，并非生产角色数据。
 - `python3 test/browser_dsh_qa.py`：隔离环境验证 DSH 配置恢复、QQ二维码页面、诊断筛选与标注；不会让真实QQ退出或发送测试消息。
-- `node scripts/integration-readonly.mjs`：只读检查实际 DSH 状态、人格、记忆、聊天和理解模块。服务器检查已读取到16条记忆、96条聊天记录、理解模块active；QQ当时处于connecting，因此页面显示“需检查”。
-- 第三方模型协议经过模拟接口测试；Gemini、Grok、OpenAI 尚无此项目凭据，尚未做真实账号联调。
+- 需要核对真实实例时，从控制台目录执行 `DSH_BOT_QQ=123456789 node scripts/integration-readonly.mjs`（将占位符替换为数字）。脚本读回运行状态，报告账号是否匹配、数据条数与模块状态。
+- 第三方模型协议使用模拟接口回归。真实凭据及渠道可用性按实例记录。
 
 接口依据：[OpenAI Responses](https://developers.openai.com/api/reference/responses/overview)、[Gemini generateContent](https://ai.google.dev/api/generate-content)、[xAI Responses](https://docs.x.ai/developers/rest-api-reference/inference/responses)。
 

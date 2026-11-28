@@ -2308,6 +2308,48 @@ function handleKeys(req, res, url) {
   return sendJson(res, 405, { error: { message: 'method not allowed' } });
 }
 
+function sendModelDetail(res, pathname) {
+  const raw = decodeURIComponent(pathname.slice('/v1/models/'.length));
+  const aliasTarget = ACTIVE_ALIASES[raw];
+  const id = aliasTarget || raw;
+  const m = ACTIVE_MODELS.find(x => x.id === id);
+  if (!m && !aliasTarget) {
+    return sendJson(res, 404, { error: { message: `model '${raw}' not found`, type: 'invalid_request_error', code: 'model_not_found' } });
+  }
+  return sendJson(res, 200, {
+    id: raw,
+    object: 'model',
+    owned_by: 'workbuddy',
+    ...(aliasTarget ? { alias_of: aliasTarget } : {}),
+    ...(m ? {
+      free: m.free,
+      credits: m.credits,
+      available: m.available,
+      context_window: m.contextWindow || (IS_CN ? 262144 : 1048576),
+      max_tokens: 32768,
+      ...(m.note ? { note: m.note } : {}),
+    } : {}),
+  });
+}
+
+function sendModelList(res) {
+  const aliasEntries = Object.entries(ACTIVE_ALIASES).map(([alias, real]) => {
+    const src = ACTIVE_MODELS.find(m => m.id === real) || {};
+    return {
+      id: alias, object: 'model', owned_by: 'workbuddy',
+      free: src.free ?? false,
+      credits: src.credits,
+      available: src.available ?? false,
+      alias_of: real,
+    };
+  });
+  return sendJson(res, 200, { object: 'list', data: ACTIVE_MODELS.map(m => ({
+    id: m.id, object: 'model', owned_by: 'workbuddy',
+    free: m.free, credits: m.credits, available: m.available,
+    ...(m.note ? { note: m.note } : {}),
+  })).concat(aliasEntries) });
+}
+
 export function createProxyServer(localKey) {
   loadCallLog();
   const server = http.createServer((req, res) => {
@@ -2352,47 +2394,13 @@ export function createProxyServer(localKey) {
 
     // 单模型详情（部分客户端会先探测 /v1/models/{id}）
     if (req.method === 'GET' && url.pathname.startsWith('/v1/models/')) {
-      const raw = decodeURIComponent(url.pathname.slice('/v1/models/'.length));
-      const aliasTarget = ACTIVE_ALIASES[raw];
-      const id = aliasTarget || raw;
-      const m = ACTIVE_MODELS.find(x => x.id === id);
-      if (!m && !aliasTarget) {
-        return sendJson(res, 404, { error: { message: `model '${raw}' not found`, type: 'invalid_request_error', code: 'model_not_found' } });
-      }
-      return sendJson(res, 200, {
-        id: raw,
-        object: 'model',
-        owned_by: 'workbuddy',
-        ...(aliasTarget ? { alias_of: aliasTarget } : {}),
-        ...(m ? {
-          free: m.free,
-          credits: m.credits,
-          available: m.available,
-          context_window: m.contextWindow || (IS_CN ? 262144 : 1048576),
-          max_tokens: 32768,
-          ...(m.note ? { note: m.note } : {}),
-        } : {}),
-      });
+      return sendModelDetail(res, url.pathname);
     }
     if (url.pathname === '/v1/keys' || url.pathname.startsWith('/v1/keys/')) {
       return handleKeys(req, res, url);
     }
     if (req.method === 'GET' && (url.pathname === '/v1/models' || url.pathname === '/models')) {
-      const aliasEntries = Object.entries(ACTIVE_ALIASES).map(([alias, real]) => {
-        const src = ACTIVE_MODELS.find(m => m.id === real) || {};
-        return {
-          id: alias, object: 'model', owned_by: 'workbuddy',
-          free: src.free ?? false,
-          credits: src.credits,
-          available: src.available ?? false,
-          alias_of: real,
-        };
-      });
-      return sendJson(res, 200, { object: 'list', data: ACTIVE_MODELS.map(m => ({
-        id: m.id, object: 'model', owned_by: 'workbuddy',
-        free: m.free, credits: m.credits, available: m.available,
-        ...(m.note ? { note: m.note } : {}),
-      })).concat(aliasEntries) });
+      return sendModelList(res);
     }
     if (req.method === 'GET' && url.pathname === '/v1/credits') {
       const acc = url.searchParams.get('account');
